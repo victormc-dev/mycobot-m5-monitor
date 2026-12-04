@@ -14,6 +14,11 @@ __pycache__/
 .wheels/*.spec
 .wheels/*.log
 
+# 动作记忆运行时数据（用户动作，随本机保留，不入库）
+memory_data.json
+_mem_test.json
+_mem_test.json.tmp
+
 # WorkBuddy 工作区数据（含会话记忆，私有）
 .workbuddy/
 

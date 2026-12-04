@@ -18,6 +18,40 @@ J1 绕世界 Z；J2/J3 肩肘共面俯仰（局部 Y）；J4 腕俯仰（局部 
 J5 腕翻滚（局部 Z，连杆轴）；J6 腕偏摆（局部 Y）。
 腕部三轴两两垂直，六个关节各画一个彩色轴环，鼠标拖动可改变视角。
 该视图是几何示意，用于观察各关节是否参与运动，不是精确 DH 参数解算。
+
+============================================================
+架构总览（教学用，按「数据从哪来 → 怎么算 → 画到哪」阅读）
+============================================================
+1) 数据源层（真机 / 演示两态统一封装）
+   AngleSource.read()       —— 统一返回 (六轴角度, 坐标, 耗时, 活动关节)。
+                             演示模式用正弦函数造数据；真机模式走串口读 get_angles()。
+   AngleSource.send_angle() —— 真机模式下把单个关节角度下发到机械臂。
+   Reader                   —— 继承 threading.Thread 的后台采样线程，
+                             串口 I/O 不阻塞界面，结果经 queue 队列投递给主线程。
+
+2) 运动学 / 数学层（纯函数，无界面依赖）
+   rot_x / rot_y / rot_z    —— 绕各坐标轴的 3x3 旋转矩阵。
+   build_arm(angles)        —— 正运动学：从 J1 到 J6 逐关节累乘旋转矩阵，
+                             算出每段连杆两端的世界坐标（串联链）。
+   project()                —— 正交投影：3D 世界坐标 → 2D 屏幕坐标。
+   lerp_angles()            —— 角度插值，取「最短角差」绕开 ±180° 边界。
+
+3) 界面层（tkinter，单线程）
+   MonitorApp               —— 主窗口，三列布局：关节数值 | 3D 姿态 | 趋势/记录。
+   _poll()                  —— 主循环（约 25 Hz）：从队列取出采样数据更新界面。
+   _animate()               —— 独立 ~30 FPS 循环：把目标角度插值后重绘 3D 视图，
+                             让画面比串口采样更流畅。
+   _draw_pose()             —— 3D 绘制：用「画家算法」（按深度远→近排序）画连杆/轴环。
+
+4) 交互功能
+   角度输入框 / 拖动条       —— 直接改角度，回车或松开后下发到机械臂。
+   操作记录（撤销/重做）     —— 每次操作记 before/after，支持回退到选中步 / 从选中步重放。
+   动作记忆（memory.py）     —— 把操作记录勾选保存为「记忆」，循环回放。
+
+5) 线程安全要点（本程序最容易踩的坑）
+   - tkinter 控件/变量只能在主线程访问；后台线程通过 queue 投递 UI 更新请求，
+     由主线程的 _poll() 统一消费（见 _replay_ui_queue）。
+   - 串口用 self._io_lock 锁串行化，避免采样线程与指令线程的命令/响应交错。
 """
 
 from __future__ import annotations
@@ -33,6 +67,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bootstrap  # noqa: E402  依赖引导（venv 优先，回退 vendor）
 import robot_profiles as profiles  # noqa: E402  新增：280 / 320 型号适配层
+import memory  # noqa: E402  新增：动作记忆（记录步骤 → 选择栏 → 循环执行）
 
 from pymycobot.mycobot280 import MyCobot280  # noqa: E402  保留原默认驱动导入
 from serial.tools import list_ports  # noqa: E402
@@ -43,7 +78,6 @@ from tkinter import ttk  # noqa: E402
 # ---------------------------------------------------------------- 常量
 JOINT_NAMES = ("J1 基座旋转", "J2 肩部", "J3 肘部", "J4 腕俯仰", "J5 腕翻滚", "J6 腕偏摆")
 JOINT_COLORS = ("#E5484D", "#F59E0B", "#10B981", "#3B82F6", "#8B5CF6", "#EC4899")
-COORD_NAMES = ("X", "Y", "Z", "Rx", "Ry", "Rz")
 LIMIT = 180.0          # 显示量程 ±180 度（实际限位以设备参数为准）
 HISTORY = 120          # 趋势曲线保留帧数
 BAR_W, BAR_H = 200, 18         # 仅为初始请求宽度；实际绘制按 winfo_width() 动态取值
@@ -53,10 +87,10 @@ POSE_W, POSE_H = 450, 320
 # 窗口自适应
 DESIGN_W, DESIGN_H = 1160, 900   # 设计尺寸（屏幕足够大时采用）
 MIN_W, MIN_H = 880, 600          # 最小窗口；更小则主区自动出现纵向滚动条
-BODY_MIN_H = 470                 # 主内容自然高度下限
+BODY_MIN_H = 620                 # 主内容自然高度下限（动作记忆已并入右列）
 POSE_CHROME = 80                 # 3D 卡片除画布外的固定开销（标题 + 按钮行 + padding）
 RIGHT_CHROME = 212               # 右列除趋势画布外的固定开销（实测校准 + 8px 余量）
-LEFT_REQ_FULL, LEFT_REQ_SHORT = 700, 580   # 左列自然高度估算（含新增型号选择卡，实测校准）
+LEFT_REQ_FULL, LEFT_REQ_SHORT = 830, 700   # 左列自然高度估算（动作记忆已移出，实测校准）
 TOP_PAD, BOTTOM_PAD = 34, 26     # 3D 画布留给顶部指示条 / 底部提示的空间
 SIDE_PAD = 10
 
@@ -104,51 +138,86 @@ POSE_SCALE = 0.72
 
 
 # ---------------------------------------------------------------- 3D 数学
+# 本段是「正运动学 + 投影」的最小实现：只用 3x3 矩阵和向量运算，不依赖 numpy。
+# 向量统一用 [x, y, z] 三元素列表表示；矩阵用 3x3 嵌套列表（行优先）。
+
 def m3mul(a, b):
+    """3x3 矩阵乘法：返回 a·b。
+
+    行优先约定：结果第 i 行第 j 列 = Σ a[i][k] * b[k][j]。
+    正运动学里用它把「上一关节的朝向」与「本关节的旋转」累乘，得到新的世界朝向。
+    """
     return [[a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j]
              for j in range(3)] for i in range(3)]
 
 
 def m3col(m, j):
+    """取矩阵 m 的第 j 列（作为向量）。列向量即「该局部坐标轴的世界朝向」。"""
     return [m[0][j], m[1][j], m[2][j]]
 
 
 def rot_z(deg):
+    """绕 Z 轴旋转 deg 度的旋转矩阵。
+
+    绕 Z 轴旋转时 x/y 坐标变化、z 不变，是三个基本旋转里最直观的一个。
+    注意用 math.radians 把「度」换成「弧度」再代入 cos/sin。
+    """
     r = math.radians(deg)
     c, s = math.cos(r), math.sin(r)
     return [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
 
 
 def rot_y(deg):
+    """绕 Y 轴旋转 deg 度的旋转矩阵。
+
+    与 rot_z 不同，绕 Y 轴时 sin 项带符号（-s 在左下），这是右手坐标系的标准形式，
+    初学者容易在这里写反符号导致旋转方向错误。
+    """
     r = math.radians(deg)
     c, s = math.cos(r), math.sin(r)
     return [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
 
 
 def rot_x(deg):
+    """绕 X 轴旋转 deg 度的旋转矩阵。x 轴分量不变。"""
     r = math.radians(deg)
     c, s = math.cos(r), math.sin(r)
     return [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
 
 
 def vadd(p, v, k=1.0):
+    """向量加法 p + k*v：把点 p 沿方向 v 平移 k 倍长度。
+
+    正运动学里用于「从当前关节出发，沿连杆方向走一段 link_len」。
+    """
     return [p[0] + v[0] * k, p[1] + v[1] * k, p[2] + v[2] * k]
 
 
 def vcross(a, b):
+    """三维向量叉积：返回同时垂直于 a、b 的向量（右手定则）。
+
+    用于构造「垂直于旋转轴的圆环」——已知轴方向，叉积两次得到平面内两个正交基。
+    """
     return [a[1] * b[2] - a[2] * b[1],
             a[2] * b[0] - a[0] * b[2],
             a[0] * b[1] - a[1] * b[0]]
 
 
 def vnorm(v):
+    """向量归一化：除以模长得到单位向量；近零向量返回兜底值 [0,0,1]。"""
     n = math.sqrt(sum(x * x for x in v))
     return [x / n for x in v] if n > 1e-9 else [0.0, 0.0, 1.0]
 
 
 def ortho_basis(axis):
-    """返回垂直于 axis 的两个单位基向量。"""
+    """返回垂直于 axis 的两个单位基向量 (v, w)。
+
+    做法：取一个与 axis 不平行的参考向量 ref，两次叉积得到一组正交基。
+    用途：画关节轴环时，需要在「垂直于旋转轴的平面」内取圆环上的点，
+    这组正交基就是这个平面上的两个坐标轴方向。
+    """
     u = vnorm(axis)
+    # 若轴接近 Z 轴（u[2] 接近 1），改用 X 轴作参考，避免叉积得到近零向量
     ref = [0.0, 0.0, 1.0] if abs(u[2]) < 0.9 else [1.0, 0.0, 0.0]
     v = vnorm(vcross(u, ref))
     w = vnorm(vcross(u, v))
@@ -156,10 +225,22 @@ def ortho_basis(axis):
 
 
 def build_arm(angles, geom=None):
-    """按 J1..J6 顺序构造串联运动链，返回全部 3D 图元所需数据。
+    """正运动学：按 J1..J6 顺序构造串联运动链，返回全部 3D 图元所需数据。
+
+    核心思路（串联链 FK）：
+      维护一个 3x3 旋转矩阵 R，表示「当前关节的局部坐标系相对世界的朝向」。
+      每到一个关节 i：先把 R 沿该关节的旋转轴累乘一个旋转矩阵（R = R·Rot(θi)），
+      于是 R 的第三列就是「下一段连杆的朝向」；再沿这个方向走 link_len 距离，
+      就得到下一个关节点的世界坐标。如此从基座一路推到末端。
 
     geom 为 (base_h, link_len, grid_extent)，由 profiles.scale_geometry() 生成；
     传 None 时沿用 280 M5 的原始可视化尺寸（完全兼容适配前行为）。
+
+    返回 dict 包含：
+      segments —— 每段连杆的 (起点, 终点, 关节号)，0 号是固定基座立柱；
+      joints   —— 每个关节的 (中心点, 旋转轴向量, 关节号)；
+      frame    —— 最终（J6 之后）的世界朝向矩阵；
+      tip      —— 末端点；fingers / cross_bar / base_pointer 为夹爪、横销、底座指针。
     """
     a = [float(x) for x in angles[:6]]
     base_h, link_len, grid_extent = geom if geom is not None else (BASE_H, LINK_LEN, 96.0)
@@ -172,19 +253,22 @@ def build_arm(angles, geom=None):
     segments.append((p, top, 0))
     p = top
 
-    # J1：基座绕世界 Z 旋转
+    # J1：基座绕世界 Z 旋转（这是唯一绕「世界轴」旋转的关节，其余都绕「自身局部轴」）
     joints.append((p, [0.0, 0.0, 1.0], 0))
-    R = rot_z(a[0])
+    R = rot_z(a[0])                        # 初始朝向即绕 Z 转 a[0]
     frames.append(R)
-    d0 = m3col(R, 0)                     # 随 J1 转动的底座指针方向
+    d0 = m3col(R, 0)                     # 随 J1 转动的底座指针方向（R 的第一列）
     base_pointer = [d0[0] * 30.0, d0[1] * 30.0, 6.0]
 
     # J2..J6 按 JOINT_SPEC 依次累加旋转并驱动一段连杆（连杆始终沿局部 Z）
     rot_of = {"x": rot_x, "y": rot_y, "z": rot_z}
     for k, col, which in JOINT_SPEC:
+        # 当前关节的旋转轴 = 累乘前的 R 的第 col 列（即该局部轴当前的世界朝向）
         joints.append((p, m3col(R, col), k))
+        # 关键一步：R = R · Rot(θ)，把本关节的旋转「叠加」到累积朝向上
         R = m3mul(R, rot_of[which](a[k]))
         frames.append(R)
+        # 连杆沿新的局部 Z 轴（R 第三列）延伸 link_len，得到下一关节点
         nxt = vadd(p, m3col(R, 2), link_len[k - 1])
         segments.append((p, nxt, k))
         p = nxt
@@ -213,7 +297,14 @@ def build_arm(angles, geom=None):
 
 
 def project(point, az, el, scale, ox, oy):
-    """正交投影：返回 (screen_x, screen_y, depth)，depth 越大越远。"""
+    """正交投影：把 3D 世界坐标映射到 2D 屏幕坐标。
+
+    步骤：先绕 Z 轴转 az（方位角），再绕 X 轴转 el（仰角），得到「相机坐标系」，
+    其中 x 为屏幕水平、y 为屏幕垂直（向上）、z 为深度。屏幕坐标 = 原点偏移 + 缩放。
+    返回 (screen_x, screen_y, depth)，depth 越大越远（供深度排序使用）。
+
+    注：这里用「正交投影」（无近大远小），比透视投影简单，教学上更直观。
+    """
     ca, sa = math.cos(az), math.sin(az)
     x1 = ca * point[0] - sa * point[1]
     y1 = sa * point[0] + ca * point[1]
@@ -246,10 +337,19 @@ def pose_points(arm):
 
 
 def lerp_angles(cur, tgt, factor=0.22):
-    """角度插值：取最小角差，避免 ±180 边界绕远路。返回 (新角度, 是否仍在移动)。"""
+    """角度插值：把当前角度 cur 向目标 tgt 平滑靠近。返回 (新角度, 是否仍在移动)。
+
+    关键点：角度有 ±180° 的「绕圈」问题——从 +179° 到 -179° 其实只差 2°，
+    但直接相减会得到 358°。这里用取模技巧求「最短角差」：
+        delta = (tgt - cur + 180) % 360 - 180   → 结果一定落在 (-180, 180]
+    这样插值总是走最近的路，不会在边界处绕一大圈。
+
+    factor 是每帧靠近的比例（0~1），越小越平滑但越慢。
+    """
     out = list(cur)
     moving = False
     for i in range(6):
+        # 最短角差：把任意角度差折算到 (-180, 180] 区间
         delta = (tgt[i] - out[i] + 180.0) % 360.0 - 180.0
         if abs(delta) > 0.02:
             v = out[i] + delta * factor
@@ -262,7 +362,15 @@ def lerp_angles(cur, tgt, factor=0.22):
 
 # ---------------------------------------------------------------- 数据源
 class AngleSource:
-    """统一真机 / 演示两种数据源。"""
+    """统一真机 / 演示两种数据源。
+
+    设计目的：让上层（界面）不用关心数据是「真的串口读到的」还是「演示造出来的」，
+    只需调用 read() / send_angle() 两个接口。这是典型的「策略/适配」思想——
+    把变化的部分（数据来源）隔离在一个类里。
+
+    演示模式（demo=True）：用正弦函数生成角度，无需硬件即可看到机械臂动画。
+    真机模式（demo=False）：通过 pymycobot 驱动走串口读写真实角度。
+    """
 
     def __init__(self, port, baud, demo, preset=DEMO_PRESETS[0], profile=None):
         self.port = port
@@ -270,10 +378,11 @@ class AngleSource:
         self.demo = demo
         self.preset = preset
         self.profile = profile or profiles.get_profile(profiles.DEFAULT_MODEL)
-        self.mc = None
+        self.mc = None                     # 真机驱动对象（演示模式下为 None）
         self._n = 0
         self._coords = None
         self.active = -1        # 当前演示关节索引，-1 表示无高亮
+        self._io_lock = threading.Lock()   # 串口访问锁：采样线程与指令线程串行化，避免命令/响应交错
 
     def open(self):
         if self.demo:
@@ -328,22 +437,23 @@ class AngleSource:
 
         self.active = -1
         self._n += 1
-        try:
-            angles = self.mc.get_angles()
-        except Exception:
-            angles = None
-        # 串口未就绪 / 通信异常时 get_angles() 可能返回 int（错误码）等非序列值，
-        # 这里统一校验类型，避免 len() 对 int 报错导致线程中断。
-        if not isinstance(angles, (list, tuple)):
-            angles = None
-        coords = None
-        if self._n % 5 == 1:                 # 坐标读取降频，减少串口往返
+        with self._io_lock:
             try:
-                coords = self.mc.get_coords()
-                if not isinstance(coords, (list, tuple)):
-                    coords = None
+                angles = self.mc.get_angles()
             except Exception:
-                coords = None
+                angles = None
+            # 串口未就绪 / 通信异常时 get_angles() 可能返回 int（错误码）等非序列值，
+            # 这里统一校验类型，避免 len() 对 int 报错导致线程中断。
+            if not isinstance(angles, (list, tuple)):
+                angles = None
+            coords = None
+            if self._n % 5 == 1:                 # 坐标读取降频，减少串口往返
+                try:
+                    coords = self.mc.get_coords()
+                    if not isinstance(coords, (list, tuple)):
+                        coords = None
+                except Exception:
+                    coords = None
         if coords:
             self._coords = coords
         ms = (time.perf_counter() - t0) * 1000.0
@@ -351,12 +461,13 @@ class AngleSource:
             return None, self._coords, ms, -1
         return [float(x) for x in angles[:6]], self._coords, ms, -1
 
-    def send_angle(self, joint_id, degree, speed=30):
+    def send_angle(self, joint_id, degree, speed=60):
         """向机械臂发送单个关节角度（1~6）。成功返回 None，失败返回错误信息。"""
         if self.demo or self.mc is None:
             return None
         try:
-            self.mc.send_angle(joint_id, degree, speed)
+            with self._io_lock:
+                self.mc.send_angle(joint_id, degree, speed)
             return None
         except Exception as exc:
             return "{}: {}".format(type(exc).__name__, exc)
@@ -366,7 +477,8 @@ class AngleSource:
         if self.demo or self.mc is None:
             return None
         try:
-            self.mc.set_gripper_state(flag, speed)
+            with self._io_lock:
+                self.mc.set_gripper_state(flag, speed)
             return None
         except Exception as exc:
             return "{}: {}".format(type(exc).__name__, exc)
@@ -376,7 +488,8 @@ class AngleSource:
         if self.demo or self.mc is None:
             return None
         try:
-            self.mc.set_gripper_value(int(value), speed)
+            with self._io_lock:
+                self.mc.set_gripper_value(int(value), speed)
             return None
         except Exception as exc:
             return "{}: {}".format(type(exc).__name__, exc)
@@ -386,12 +499,35 @@ class AngleSource:
         if self.demo or self.mc is None:
             return None
         try:
-            v = self.mc.get_gripper_value()
+            with self._io_lock:
+                v = self.mc.get_gripper_value()
             if isinstance(v, (int, float)):
                 return int(v)
             return None
         except Exception:
             return None
+
+    def send_gripper(self, value, method="value"):
+        """按指定方式发送夹爪指令（统一入口，供回放/往复/回滚共用）。
+
+        value 始终是「开度语义」0~100（0=闭合，100=张开）：
+        - method='value' → set_gripper_value(value)，直接下发精细开度；
+        - method='state'  → set_gripper_state(flag)，自适应夹爪开关语义：
+            value>=50 张开 → flag 0；value<50 闭合 → flag 1。
+        成功返回 None，失败返回错误信息。
+        """
+        if self.demo or self.mc is None:
+            return None
+        try:
+            with self._io_lock:
+                if method == "state":
+                    flag = 0 if value >= 50 else 1
+                    self.mc.set_gripper_state(flag, 50)
+                else:
+                    self.mc.set_gripper_value(int(value), 50)
+            return None
+        except Exception as exc:
+            return "{}: {}".format(type(exc).__name__, exc)
 
     def close(self):
         try:
@@ -403,16 +539,25 @@ class AngleSource:
 
 
 class Reader(threading.Thread):
-    """后台采样线程：串口读取不阻塞 UI。"""
+    """后台采样线程：串口读取不阻塞 UI。
+
+    为什么要单独开线程？串口 read 可能阻塞几十毫秒甚至更久（等数据到达），
+    如果放在主线程里，整个界面会「卡住」无法响应鼠标键盘。
+    这里让 Reader 在后台循环采样，每读一帧就 put 进 queue 队列，
+    主线程的 _poll() 再统一取出更新界面——这就是「生产者-消费者」模型。
+
+    stop_evt 是停止标志：外部调用 stop_evt.set() 后，循环退出、关闭串口。
+    """
 
     def __init__(self, source, interval_ms, out):
-        super().__init__(daemon=True)
+        super().__init__(daemon=True)     # daemon=True：主窗口关闭时线程自动结束
         self.source = source
         self.interval = interval_ms / 1000.0
-        self.out = out
+        self.out = out                    # queue.Queue，把 (kind, payload) 投给主线程
         self.stop_evt = threading.Event()
 
     def run(self):
+        # 打开串口（失败则投递 error/closed 并退出）
         try:
             self.source.open()
         except Exception as exc:
@@ -420,6 +565,7 @@ class Reader(threading.Thread):
             self.out.put(("closed", None))
             return
         self.out.put(("ready", None))
+        # 采样主循环：读一帧 → 投递 → 等待 interval
         try:
             while not self.stop_evt.is_set():
                 try:
@@ -427,7 +573,7 @@ class Reader(threading.Thread):
                 except Exception as exc:
                     self.out.put(("error", "{}: {}".format(type(exc).__name__, exc)))
                     break
-                self.stop_evt.wait(self.interval)
+                self.stop_evt.wait(self.interval)   # 可被 stop_evt.set() 立即唤醒
         finally:
             self.source.close()
             self.out.put(("closed", None))
@@ -435,6 +581,18 @@ class Reader(threading.Thread):
 
 # ---------------------------------------------------------------- 界面
 class MonitorApp(tk.Tk):
+    """主窗口：整个监控程序的核心类，继承 tk.Tk（即窗口本身）。
+
+    布局分三列（见 _build_body）：
+      左列 —— 关节角度数值 + 可编辑输入框 + 拖动条 + 夹爪控制；
+      中列 —— 六轴 3D 姿态动画（可拖动旋转视角）；
+      右列 —— 角度趋势曲线 + 操作记录（撤销/重做）+ 动作记忆。
+
+    两条「心跳」循环驱动界面刷新（都用 after() 定时回调，非多线程）：
+      _poll()    约 25 Hz —— 消费采样队列、更新数字/进度条/趋势；
+      _animate() 约 30 FPS —— 独立插值并重绘 3D 视图，画面更流畅。
+    """
+
     def __init__(self, force_demo=False, model=profiles.DEFAULT_MODEL):
         super().__init__()
         self.profile = profiles.get_profile(model)
@@ -451,6 +609,7 @@ class MonitorApp(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self.q = queue.Queue()
+        self._replay_ui_queue = queue.Queue()   # 回放步骤的 UI 更新请求（后台线程 → 主线程）
         self.reader = None
         self.running = False
         self.frames = 0
@@ -464,6 +623,7 @@ class MonitorApp(tk.Tk):
         # 角度条拖动状态
         self._bar_dragging = -1      # 正在拖动的关节索引，-1 表示无
         self._bar_edit = [0.0] * 6   # 拖动过程中的临时目标角度
+        self._angle_editing = False  # 是否有角度输入框正在编辑（避免被采样回写覆盖）
 
         # 夹爪状态
         self.gripper_val = 0         # 当前夹爪开度 0~100（0=闭合，100=张开）
@@ -479,6 +639,22 @@ class MonitorApp(tk.Tk):
         self.op_listbox = None         # 操作记录列表控件（延迟绑定）
         self.op_count_label = None     # 记录条数显示
         self.redo_btn = None           # 重做按钮（延迟绑定）
+
+        # 动作记忆（280 M5 记忆功能：记录步骤 → 选择栏 → 循环执行）
+        self.mem_store = memory.MemoryStore()   # 记忆项持久化仓库
+        self.mem_player = memory.MemoryPlayer(
+            self._memory_execute_step)          # 循环执行引擎（回调绑定）
+        self.mem_box = None             # 记忆选择栏（延迟绑定）
+        self.mem_play_btn = None        # 循环执行按钮（延迟绑定）
+        self.mem_record_btn = None      # 录制按钮（延迟绑定）
+        self.mem_step_var = tk.StringVar(value="1.0")   # 每步间隔（秒）
+        self.mem_loop_var = tk.StringVar(value="1.0")   # 循环间隔（秒）
+        self._recording = False         # 是否正在录制
+        self._rec_buf = []              # 录制缓冲区（本次录制已捕获的步骤）
+
+        # 操作记录往复循环（正→反→正…来回执行选中步骤，方便循环作业）
+        self.pingpong_player = memory.PingPongPlayer(self._pingpong_step)
+        self.pingpong_btn = None        # 往复循环按钮（延迟绑定）
 
         # 视角状态
         self.view_az = math.radians(-35.0)
@@ -514,6 +690,9 @@ class MonitorApp(tk.Tk):
         仅替换 Canvas window 项，六轴渲染、数据源、演示预设一律不动。
         """
         if prof.key == "p340":
+            # 记忆功能仅用于六轴（280/320），切到四轴前停止循环执行
+            if getattr(self, "mem_player", None) is not None and self.mem_player.running:
+                self._memory_stop_play()
             if self.p340_view is None:
                 import p340_view
                 self.p340_view = p340_view.P340Panel(self.host_canvas,
@@ -615,8 +794,14 @@ class MonitorApp(tk.Tk):
                            selectcolor="#DBEAFE", fg=TEXT, font=FONT_TINY,
                            relief="flat", padx=4, pady=1).pack(side="left", padx=1, pady=3)
 
-        tk.Label(left, text="六关节角度  ( 单位: 度 )", bg=CARD, fg=TEXT,
-                 font=FONT_UI_B).pack(anchor="w", padx=14, pady=(12, 2))
+        # 标题行：左侧标题，右侧「全归零」按钮（六关节一键回零位）
+        title_row = tk.Frame(left, bg=CARD)
+        title_row.pack(fill="x", padx=14, pady=(12, 2))
+        tk.Label(title_row, text="六关节角度  ( 单位: 度 )", bg=CARD, fg=TEXT,
+                 font=FONT_UI_B).pack(side="left")
+        tk.Button(title_row, text="全归零", command=self._zero_all,
+                  font=FONT_SMALL, bg="#EDF1F6", fg=TEXT, relief="flat",
+                  padx=8).pack(side="right")
         self.limit_caption = tk.Label(
             left, text=self.profile.limit_caption or "显示量程 ±180；实际限位以设备参数为准",
             bg=CARD, fg=MUTED, font=FONT_SMALL, justify="left", anchor="w", wraplength=200)
@@ -630,9 +815,23 @@ class MonitorApp(tk.Tk):
             head = tk.Frame(row, bg=CARD)
             head.pack(fill="x")
             tk.Label(head, text=name, bg=CARD, fg=JOINT_COLORS[i], font=FONT_UI_B).pack(side="left")
-            v = tk.Label(head, text="--.--", bg=CARD, fg=TEXT, font=FONT_NUM, width=9, anchor="e")
+            v = tk.Entry(head, bg=CARD, fg=TEXT, font=FONT_NUM, width=9,
+                         justify="right", relief="flat", highlightthickness=1,
+                         highlightbackground=GRID, highlightcolor=JOINT_COLORS[i])
             v.pack(side="right")
+            v.insert(0, "--.--")
+            # 数字可直接编辑：回车或失焦时提交新角度
+            v.bind("<Return>", lambda e, idx=i: self._angle_entry_commit(idx))
+            v.bind("<FocusOut>", lambda e, idx=i: self._angle_entry_commit(idx))
+            v.bind("<FocusIn>", lambda e, idx=i: self._angle_entry_focus_in(idx))
             self.value_labels.append(v)
+            # 微调按钮：±5° 精细调整（不依赖输入框焦点，直接在当前值上增减）
+            tk.Button(head, text="+5", command=lambda idx=i: self._angle_nudge(idx, 5),
+                      font=FONT_TINY, bg="#DBEAFE", fg="#1D4ED8", relief="flat",
+                      width=3, padx=1).pack(side="right", padx=(0, 2))
+            tk.Button(head, text="-5", command=lambda idx=i: self._angle_nudge(idx, -5),
+                      font=FONT_TINY, bg="#FEE2E2", fg="#B91C1C", relief="flat",
+                      width=3, padx=1).pack(side="right", padx=(0, 4))
             c = tk.Canvas(row, width=BAR_W, height=BAR_H, bg=TRACK, highlightthickness=0)
             c.pack(fill="x", pady=(4, 0))
             # 拖动角度条：按下/拖动更新预览，松开时发送到机械臂
@@ -707,16 +906,14 @@ class MonitorApp(tk.Tk):
         tk.Button(btnrow, text="复位视角", command=self._pose_reset, font=FONT_SMALL,
                   relief="flat", bg="#EDF1F6", fg=TEXT, padx=10).pack(side="right")
 
-        # 右列：趋势 + 末端坐标
+        # 右列：趋势 + 操作记录
         right = tk.Frame(body, bg=BG)
         right.grid(row=0, column=2, sticky="nsew")
         self.right_frame = right
         self._tip_compact = False
         right.grid_columnconfigure(0, weight=1)
         right.grid_rowconfigure(0, weight=0)
-        right.grid_rowconfigure(1, weight=0)
-        right.grid_rowconfigure(2, weight=1)   # 操作记录卡片占据剩余高度
-        right.grid_rowconfigure(3, weight=0)
+        right.grid_rowconfigure(1, weight=1)   # 操作记录卡片占据剩余高度
 
         f1 = tk.Frame(right, bg=CARD, highlightthickness=1, highlightbackground=GRID)
         f1.grid(row=0, column=0, sticky="new", pady=(0, 8))
@@ -730,27 +927,9 @@ class MonitorApp(tk.Tk):
             tk.Label(legend, text="J{}".format(i + 1), bg=CARD, fg=JOINT_COLORS[i],
                      font=FONT_SMALL).pack(side="left", padx=6)
 
-        f3 = tk.Frame(right, bg=CARD, highlightthickness=1, highlightbackground=GRID)
-        f3.grid(row=1, column=0, sticky="new", pady=(0, 8))
-        self.f3 = f3
-        tk.Label(f3, text="末端坐标（真机，每 5 帧刷新）", bg=CARD, fg=TEXT,
-                 font=FONT_UI_B).pack(anchor="w", padx=12, pady=(8, 2))
-        self.coord_labels = []
-        grid = tk.Frame(f3, bg=CARD)
-        grid.pack(fill="x", padx=12, pady=(0, 8))
-        for col in range(4):
-            grid.columnconfigure(col, weight=1 if col % 2 else 0)
-        for i, nm in enumerate(COORD_NAMES):
-            tk.Label(grid, text=nm, bg=CARD, fg=MUTED, font=FONT_SMALL, width=2).grid(
-                row=i // 2, column=(i % 2) * 2, padx=(0, 2), pady=2, sticky="w")
-            lab = tk.Label(grid, text="--", bg="#F3F5F8", fg=TEXT, font=("Consolas", 10),
-                           width=8, anchor="e")
-            lab.grid(row=i // 2, column=(i % 2) * 2 + 1, padx=(0, 8), pady=2, sticky="ew")
-            self.coord_labels.append(lab)
-
         # ---- 操作记录卡片（支持回滚）
         f4 = tk.Frame(right, bg=CARD, highlightthickness=1, highlightbackground=GRID)
-        f4.grid(row=2, column=0, sticky="nsew", pady=(0, 0))
+        f4.grid(row=1, column=0, sticky="nsew", pady=(0, 0))
         self.op_frame = f4
         ophead = tk.Frame(f4, bg=CARD)
         ophead.pack(fill="x", padx=12, pady=(8, 2))
@@ -765,32 +944,54 @@ class MonitorApp(tk.Tk):
         oplist.pack(fill="both", expand=True, padx=8, pady=(0, 4))
         self.op_listbox = tk.Listbox(oplist, bg="#F8FAFC", fg=TEXT, font=FONT_SMALL,
                                      height=6, relief="flat", highlightthickness=0,
-                                     activestyle="none", exportselection=False)
+                                     activestyle="none", exportselection=False,
+                                     selectmode="extended")
         opsb = ttk.Scrollbar(oplist, orient="vertical", command=self.op_listbox.yview)
         self.op_listbox.configure(yscrollcommand=opsb.set)
         self.op_listbox.pack(side="left", fill="both", expand=True)
         opsb.pack(side="right", fill="y")
 
+        # 统一按钮区：操作记录 + 动作记忆的操作按键合并到一处
+        # 行1 —— 记录操作：撤销/重做/清空 + 往复循环
         opbtn = tk.Frame(f4, bg=CARD)
-        opbtn.pack(fill="x", padx=8, pady=(0, 8))
+        opbtn.pack(fill="x", padx=8, pady=(0, 4))
         tk.Button(opbtn, text="撤销上一步", command=self._rollback, font=FONT_SMALL,
-                  bg="#F59E0B", fg="white", relief="flat", padx=8).pack(side="left", padx=2)
+                  bg="#F59E0B", fg="white", relief="flat", padx=6).pack(side="left", padx=2)
         self.redo_btn = tk.Button(opbtn, text="重做", command=self._redo, font=FONT_SMALL,
-                                  bg="#10B981", fg="white", relief="flat", padx=8)
+                                  bg="#10B981", fg="white", relief="flat", padx=6)
         self.redo_btn.pack(side="left", padx=2)
         self.redo_btn.config(state="disabled", bg="#C7CDD6")   # 初始无重做内容
         tk.Button(opbtn, text="清空记录", command=self._clear_ops, font=FONT_SMALL,
-                  bg="#EDF1F6", fg=TEXT, relief="flat", padx=8).pack(side="left", padx=2)
+                  bg="#EDF1F6", fg=TEXT, relief="flat", padx=6).pack(side="left", padx=2)
+        self.pingpong_btn = tk.Button(opbtn, text="往复循环", command=self._toggle_pingpong,
+                                      font=FONT_SMALL, bg="#0891B2", fg="white",
+                                      relief="flat", padx=6)
+        self.pingpong_btn.pack(side="left", padx=2)
 
-        # 第二行：回退到选中处 / 从选中处重放（两个独立按钮）
+        # 行2 —— 动作记忆来源：保存勾选步骤 / 开始录制
         opbtn2 = tk.Frame(f4, bg=CARD)
-        opbtn2.pack(fill="x", padx=8, pady=(0, 8))
-        tk.Label(opbtn2, text="点击列表选中一条，然后回退或重放",
-                 bg=CARD, fg=MUTED, font=FONT_TINY).pack(side="left")
-        tk.Button(opbtn2, text="从选中处重放", command=self._replay_from_selection,
-                  font=FONT_SMALL, bg="#8B5CF6", fg="white", relief="flat", padx=6).pack(side="right", padx=2)
-        tk.Button(opbtn2, text="回退到选中处", command=self._rollback_to_selection,
-                  font=FONT_SMALL, bg="#F59E0B", fg="white", relief="flat", padx=6).pack(side="right", padx=2)
+        opbtn2.pack(fill="x", padx=8, pady=(0, 4))
+        tk.Button(opbtn2, text="保存勾选步骤", command=self._memory_save_selected,
+                  font=FONT_SMALL, bg="#EDF1F6", fg=TEXT, relief="flat", padx=6).pack(side="left", padx=2)
+        self.mem_record_btn = tk.Button(opbtn2, text="开始录制", command=self._memory_toggle_record,
+                                        font=FONT_SMALL, bg="#EDF1F6", fg=TEXT, relief="flat", padx=6)
+        self.mem_record_btn.pack(side="left", padx=2)
+
+        # 行3 —— 动作记忆执行：循环执行 / 删除 / 重命名
+        opbtn3 = tk.Frame(f4, bg=CARD)
+        opbtn3.pack(fill="x", padx=8, pady=(0, 8))
+        self.mem_play_btn = tk.Button(opbtn3, text="循环执行", command=self._memory_toggle_play,
+                                      font=FONT_SMALL, bg="#2563EB", fg="white", relief="flat", padx=6)
+        self.mem_play_btn.pack(side="left", padx=2)
+        tk.Button(opbtn3, text="删除", command=self._memory_delete, font=FONT_SMALL,
+                  bg="#F87171", fg="white", relief="flat", padx=6).pack(side="left", padx=2)
+        tk.Button(opbtn3, text="重命名", command=self._memory_rename, font=FONT_SMALL,
+                  bg="#EDF1F6", fg=TEXT, relief="flat", padx=6).pack(side="left", padx=2)
+
+        # ---- 动作记忆（合并到本卡片底部，与操作记录联动）
+        sep = tk.Frame(f4, bg=GRID, height=1)
+        sep.pack(fill="x", padx=8, pady=(0, 4))
+        self._build_memory_card(f4)
 
     def _build_status(self):
         bar = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=GRID)
@@ -947,6 +1148,12 @@ class MonitorApp(tk.Tk):
             self._start()
 
     def _start(self):
+        """开始采集：创建数据源 + 后台采样线程并启动。
+
+        演示模式：不连串口，数据由 AngleSource 内部的正弦函数生成；
+        真机模式：用当前选中的串口 + 波特率创建驱动。
+        P340 走独立的四轴面板，其余型号统一走 Reader 采样线程。
+        """
         demo = self.demo_var.get()
         try:
             baud = int(self.baud_var.get())
@@ -975,10 +1182,17 @@ class MonitorApp(tk.Tk):
         self.reader.start()
 
     def _stop(self):
+        """停止采集：置停止标志让采样线程退出，并顺带停掉循环执行。"""
         if self.reader is not None:
             self.reader.stop_evt.set()
         if self.p340_view is not None:
             self.p340_view.stop()
+        # 停止采集时同时停止循环执行（真机指令依赖采集线程/驱动）
+        if getattr(self, "mem_player", None) is not None and self.mem_player.running:
+            self._memory_stop_play()
+        # 同步停止往复循环
+        if getattr(self, "pingpong_player", None) is not None and self.pingpong_player.running:
+            self._stop_pingpong()
         self.running = False
         self.run_btn.config(text="开始采集", bg="#2563EB")
         self._set_status("已停止采集")
@@ -1010,11 +1224,39 @@ class MonitorApp(tk.Tk):
 
     # ---- 数据轮询
     def _poll(self):
+        """主循环（约 25 Hz）：这是「后台线程 → 主线程」数据的中转站。
+
+        每次调用做两件事：
+        1) 消费 _replay_ui_queue —— 循环执行线程投递的 UI 更新请求（角度/夹爪）。
+        2) 消费 self.q —— 采样线程投递的消息：
+             "ready" 采集中 / "error" 出错 / "closed" 已关闭 / "data" 新数据帧。
+        "data" 帧交给 _update() 刷新界面。
+
+        之所以用队列而不是让后台线程直接改界面，是因为 tkinter 的控件/变量
+        只能在主线程操作，跨线程调用会报错或崩溃（见文件头「线程安全要点」）。
+        """
+        # 消费回放步骤的 UI 更新请求（由循环执行线程放入）
+        try:
+            while True:
+                item = self._replay_ui_queue.get_nowait()
+                if item[0] == "angle":
+                    self._memory_step_angle_ui(item[1], item[2])
+                elif item[0] == "gripper":
+                    self._memory_step_gripper_ui(item[1], item[2] if len(item) > 2 else "value")
+                elif item[0] == "pingpong_angle":
+                    self._pingpong_step_ui(item[1], item[2])
+                elif item[0] == "pingpong_gripper":
+                    self._pingpong_step_gripper_ui(item[1])
+        except queue.Empty:
+            pass
         try:
             while True:
                 kind, payload = self.q.get_nowait()
                 if kind == "ready":
                     self._set_status("采集中...")
+                    # 真机连接成功（非演示）时自动把六关节归零一次
+                    if not self.demo_var.get():
+                        self._zero_all()
                 elif kind == "error":
                     self._set_status("错误: " + str(payload))
                     self.running = False
@@ -1061,18 +1303,12 @@ class MonitorApp(tk.Tk):
         for i, val in enumerate(angles):
             if i == self._bar_dragging:
                 continue          # 正在拖动的关节保留拖动预览，不被读回值覆盖
-            self.value_labels[i].config(text="{:+.2f}".format(val))
+            self._update_angle_display(i, val)
             self._draw_bar(self.bar_canvases[i], val, JOINT_COLORS[i],
                            self.profile.display_limit)
         self._draw_trend()
         # 3D 姿态由 _animate 以 ~30 FPS 插值绘制，此处不直接重绘
 
-        if coords:
-            for i, lab in enumerate(self.coord_labels):
-                try:
-                    lab.config(text="{:.1f}".format(float(coords[i])))
-                except (IndexError, TypeError, ValueError):
-                    lab.config(text="--")
         mode = "演示" if self.demo_var.get() else "真机 " + self.port_var.get()
         extra = " | 演示 J{}".format(active + 1) if active >= 0 else ""
         over = profiles.over_limit(self.profile, angles)
@@ -1100,6 +1336,100 @@ class MonitorApp(tk.Tk):
             c.create_rectangle(x0, 2, x1, h - 2, fill=color, outline="")
         c.create_line(mid, 0, mid, h, fill="#AAB2BF")
 
+    def _update_angle_display(self, idx, val):
+        """统一更新某关节角度数字显示（输入框）。编辑中则跳过，避免打断输入。"""
+        if self._angle_editing and idx == getattr(self, "_angle_editing_idx", -1):
+            return
+        e = self.value_labels[idx]
+        e.delete(0, "end")
+        e.insert(0, "{:+.2f}".format(val))
+
+    def _angle_entry_focus_in(self, idx):
+        """角度输入框获得焦点：标记编辑中，防止采样回写覆盖。"""
+        self._angle_editing = True
+        self._angle_editing_idx = idx
+
+    def _angle_entry_commit(self, idx):
+        """提交角度输入框中的数值：解析 → 校验量程 → 更新界面/记录/发送。"""
+        self._angle_editing = False
+        self._angle_editing_idx = -1
+        e = self.value_labels[idx]
+        raw = e.get().strip()
+        try:
+            val = float(raw)
+        except ValueError:
+            self._set_status("J{} 角度输入无效：{}".format(idx + 1, raw or "空"))
+            self._sync_angle_display(idx, self.sent_angles[idx])
+            return
+        limit = self.profile.display_limit
+        if not (-limit - 1e-9 <= val <= limit + 1e-9):
+            self._set_status("J{} 角度 {} 超出量程 ±{}°".format(idx + 1, val, int(limit)))
+            self._sync_angle_display(idx, self.sent_angles[idx])
+            return
+        self._apply_angle_change(idx, val)
+
+    def _angle_nudge(self, idx, delta):
+        """在当前角度上增减 delta（默认 ±5°）做精细调整。
+
+        读取当前角度（优先已发送快照），加上 delta 后夹紧到量程，再走
+        _apply_angle_change 统一更新界面/记录/发送。不依赖输入框焦点状态。
+        """
+        limit = self.profile.display_limit
+        cur = self.sent_angles[idx]
+        new_val = max(-limit, min(limit, cur + delta))
+        self._apply_angle_change(idx, new_val)
+
+    def _sync_angle_display(self, idx, val):
+        """强制刷新角度输入框显示为指定值（不跳过编辑态）。"""
+        e = self.value_labels[idx]
+        e.delete(0, "end")
+        e.insert(0, "{:+.2f}".format(val))
+
+    def _apply_angle_change(self, idx, new_val):
+        """把关节角度驱动到 new_val：更新显示/姿态/角度条，记录并发送指令。"""
+        before = self.sent_angles[idx]
+        self.sent_angles[idx] = new_val
+        self.target_angles[idx] = new_val
+        self.pose_angles[idx] = new_val
+        self._bar_edit[idx] = new_val
+        self._sync_angle_display(idx, new_val)
+        self._draw_bar(self.bar_canvases[idx], new_val,
+                       JOINT_COLORS[idx], self.profile.display_limit)
+        if abs(new_val - before) > 0.01:
+            self._record_op("angle", before, new_val, joint_id=idx + 1)
+        if not self.demo_var.get() and self.reader is not None:
+            res = self.reader.source.send_angle(idx + 1, new_val)
+            if res is not None:
+                self._set_status("发送 J{} -> {:+.2f}°：{}".format(
+                    idx + 1, new_val, res))
+
+    def _zero_all(self):
+        """一键把六关节全部归零：更新界面 + 记录 + 发送（真机）。
+
+        连接成功自动归零也走此方法（auto=True 时静默，不弹额外提示）。
+        每个关节都归到 0°，真机模式下逐关节发送 send_angle(j, 0)。
+        """
+        demo = self.demo_var.get()
+        sent_any = False
+        for idx in range(6):
+            before = self.sent_angles[idx]
+            self.sent_angles[idx] = 0.0
+            self.target_angles[idx] = 0.0
+            self.pose_angles[idx] = 0.0
+            self._bar_edit[idx] = 0.0
+            self._sync_angle_display(idx, 0.0)
+            self._draw_bar(self.bar_canvases[idx], 0.0,
+                           JOINT_COLORS[idx], self.profile.display_limit)
+            if abs(0.0 - before) > 0.01:
+                self._record_op("angle", before, 0.0, joint_id=idx + 1)
+            if not demo and self.reader is not None:
+                self.reader.source.send_angle(idx + 1, 0.0)
+                sent_any = True
+        if demo or self.reader is None:
+            self._set_status("六关节已归零（演示模式，未发送）")
+        elif sent_any:
+            self._set_status("六关节已归零并发送")
+
     def _bar_x_to_angle(self, idx, x):
         """把角度条上的鼠标 x 坐标换算为角度值（按当前型号量程）。"""
         c = self.bar_canvases[idx]
@@ -1114,7 +1444,7 @@ class MonitorApp(tk.Tk):
         self._bar_edit[idx] = self._bar_x_to_angle(idx, evt.x)
         self._draw_bar(self.bar_canvases[idx], self._bar_edit[idx],
                        JOINT_COLORS[idx], self.profile.display_limit)
-        self.value_labels[idx].config(text="{:+.2f}".format(self._bar_edit[idx]))
+        self._sync_angle_display(idx, self._bar_edit[idx])
 
     def _bar_drag(self, evt, idx):
         if self._bar_dragging != idx:
@@ -1122,7 +1452,7 @@ class MonitorApp(tk.Tk):
         self._bar_edit[idx] = self._bar_x_to_angle(idx, evt.x)
         self._draw_bar(self.bar_canvases[idx], self._bar_edit[idx],
                        JOINT_COLORS[idx], self.profile.display_limit)
-        self.value_labels[idx].config(text="{:+.2f}".format(self._bar_edit[idx]))
+        self._sync_angle_display(idx, self._bar_edit[idx])
         # 实时驱动 3D 姿态预览
         self.target_angles[idx] = self._bar_edit[idx]
         self.pose_angles[idx] = self._bar_edit[idx]
@@ -1135,7 +1465,7 @@ class MonitorApp(tk.Tk):
         self._bar_edit[idx] = new_val
         self._draw_bar(self.bar_canvases[idx], new_val,
                        JOINT_COLORS[idx], self.profile.display_limit)
-        self.value_labels[idx].config(text="{:+.2f}".format(new_val))
+        self._sync_angle_display(idx, new_val)
         self.target_angles[idx] = new_val
         self.pose_angles[idx] = new_val
 
@@ -1202,36 +1532,36 @@ class MonitorApp(tk.Tk):
         # 记录操作（无论演示/真机）
         before = self.sent_gripper
         if abs(val - before) > 0:
-            self._record_op("gripper", before, val)
+            self._record_op("gripper", before, val, method="value")
             self.sent_gripper = val
         if self.demo_var.get() or self.reader is None:
             self._set_status("夹爪开度 {} %（演示模式，未发送）".format(val))
             return
-        res = self.reader.source.set_gripper_value(val)
+        res = self.reader.source.send_gripper(val, method="value")
         self._set_status("夹爪开度 {} %：{}".format(val, "已发送" if res is None else res))
 
     def _gripper_open(self):
         self._apply_gripper_value(100)
         before = self.sent_gripper
         if abs(100 - before) > 0:
-            self._record_op("gripper", before, 100)
+            self._record_op("gripper", before, 100, method="state")
             self.sent_gripper = 100
         if self.demo_var.get() or self.reader is None:
             self._set_status("夹爪张开（演示模式，未发送）")
             return
-        res = self.reader.source.set_gripper_state(0)
+        res = self.reader.source.send_gripper(100, method="state")
         self._set_status("夹爪张开：{}".format("已发送" if res is None else res))
 
     def _gripper_close(self):
         self._apply_gripper_value(0)
         before = self.sent_gripper
         if abs(0 - before) > 0:
-            self._record_op("gripper", before, 0)
+            self._record_op("gripper", before, 0, method="state")
             self.sent_gripper = 0
         if self.demo_var.get() or self.reader is None:
             self._set_status("夹爪闭合（演示模式，未发送）")
             return
-        res = self.reader.source.set_gripper_state(1)
+        res = self.reader.source.send_gripper(0, method="state")
         self._set_status("夹爪闭合：{}".format("已发送" if res is None else res))
 
     def _gripper_release_full(self):
@@ -1241,12 +1571,213 @@ class MonitorApp(tk.Tk):
         res = self.reader.source.set_gripper_state(254)
         self._set_status("夹爪释放：{}".format("已发送" if res is None else res))
 
+    # ---- 动作记忆（280 M5 记忆功能）
+    def _build_memory_card(self, parent):
+        """「动作记忆」区块：仅保留记忆选择栏 + 间隔设置。
+
+        操作按键（保存勾选步骤 / 开始录制 / 循环执行 / 删除 / 重命名）
+        已与操作记录的按钮合并到上方的统一按钮区。
+        """
+        tk.Label(parent, text="动作记忆（记录步骤并循环执行）", bg=CARD, fg=TEXT,
+                 font=FONT_UI_B).pack(anchor="w", padx=8, pady=(4, 2))
+        card = tk.Frame(parent, bg="#F8FAFC", highlightthickness=1, highlightbackground=GRID)
+        card.pack(fill="x", padx=8, pady=(0, 8))
+
+        # 记忆选择栏（下拉）
+        sel = tk.Frame(card, bg="#F8FAFC")
+        sel.pack(fill="x", padx=8, pady=(8, 2))
+        tk.Label(sel, text="记忆", bg="#F8FAFC", fg=MUTED, font=FONT_SMALL).pack(side="left", padx=(0, 4))
+        self.mem_box = ttk.Combobox(sel, state="readonly", font=FONT_SMALL, width=14,
+                                    values=self.mem_store.names())
+        self.mem_box.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self._refresh_mem_box()
+        if self.mem_store.names():
+            self.mem_box.set(self.mem_store.names()[0])
+
+        # 间隔设置
+        iv = tk.Frame(card, bg="#F8FAFC")
+        iv.pack(fill="x", padx=8, pady=(2, 8))
+        tk.Label(iv, text="每步", bg="#F8FAFC", fg=MUTED, font=FONT_TINY).pack(side="left")
+        tk.Entry(iv, textvariable=self.mem_step_var, width=4, font=FONT_SMALL,
+                 justify="center").pack(side="left", padx=(2, 6))
+        tk.Label(iv, text="循环", bg="#F8FAFC", fg=MUTED, font=FONT_TINY).pack(side="left")
+        tk.Entry(iv, textvariable=self.mem_loop_var, width=4, font=FONT_SMALL,
+                 justify="center").pack(side="left", padx=(2, 6))
+        tk.Label(iv, text="秒", bg="#F8FAFC", fg=MUTED, font=FONT_TINY).pack(side="left")
+
+    def _refresh_mem_box(self):
+        """刷新记忆选择栏的可选项。"""
+        if self.mem_box is None:
+            return
+        names = self.mem_store.names()
+        self.mem_box["values"] = names
+
+    def _memory_save_selected(self):
+        """把操作记录列表里勾选的步骤（可多选）保存为一个命名记忆项。"""
+        if self.op_listbox is None:
+            return
+        sel = self.op_listbox.curselection()
+        if not sel:
+            self._set_status("请先在「操作记录」列表里勾选要保存的步骤（可 Ctrl/Shift 多选）")
+            return
+        # 按索引升序保存，保证记忆步骤顺序与操作时间顺序一致
+        sel = sorted(sel)
+        steps = [memory.MemoryStep.from_op(self.op_history[i]) for i in sel]
+        name = self._memory_ask_name("保存记忆")
+        if not name:
+            return
+        n = self.mem_store.upsert(name, steps)
+        self._refresh_mem_box()
+        self.mem_box.set(name)
+        self._set_status("已保存记忆「{}」：{} 步（来源：操作记录勾选）".format(name, n))
+
+    def _memory_ask_name(self, title):
+        """弹窗让用户输入记忆名称；取消返回 None。"""
+        import tkinter.simpledialog as sd
+        name = sd.askstring(title, "记忆名称：", parent=self)
+        name = (name or "").strip()
+        if not name:
+            return None
+        return name
+
+    def _memory_toggle_record(self):
+        """开始 / 停止录制当前操作序列。"""
+        if self._recording:
+            # 停止录制：把缓冲区存为命名记忆
+            if not self._rec_buf:
+                self._recording = False
+                self.mem_record_btn.config(text="开始录制", bg="#EDF1F6")
+                self._set_status("本次未录制到任何步骤，已取消录制")
+                return
+            name = self._memory_ask_name("保存录制")
+            if not name:
+                # 用户取消命名但保留了缓冲，维持录制状态以便继续
+                return
+            n = self.mem_store.upsert(name, self._rec_buf)
+            self._recording = False
+            self._rec_buf = []
+            self.mem_record_btn.config(text="开始录制", bg="#EDF1F6")
+            self._refresh_mem_box()
+            self.mem_box.set(name)
+            self._set_status("已保存记忆「{}」：{} 步（来源：录制）".format(name, n))
+        else:
+            self._recording = True
+            self._rec_buf = []
+            self.mem_record_btn.config(text="停止录制", bg="#DC2626", fg="white")
+            self._set_status("录制中：请拖动角度条 / 夹爪，完成后点「停止录制」")
+
+    def _memory_toggle_play(self):
+        """开始 / 停止循环执行当前选中的记忆项。"""
+        if self.mem_player.running:
+            self._memory_stop_play()
+            return
+        name = self.mem_box.get() if self.mem_box else ""
+        mem = self.mem_store.get(name)
+        if mem is None or not mem.steps:
+            self._set_status("请先选择（或保存）一个非空的记忆项")
+            return
+        try:
+            step_iv = max(0.0, float(self.mem_step_var.get()))
+        except ValueError:
+            self._set_status("每步间隔必须是数字（秒）")
+            return
+        try:
+            loop_iv = max(0.0, float(self.mem_loop_var.get()))
+        except ValueError:
+            self._set_status("循环间隔必须是数字（秒）")
+            return
+        self.mem_player.step_interval = step_iv
+        self.mem_player.loop_interval = loop_iv
+        self.mem_player.start(mem)
+        self.mem_play_btn.config(text="停止", bg="#DC2626")
+        self._set_status("循环执行记忆「{}」（{} 步）...".format(name, len(mem.steps)))
+
+    def _memory_stop_play(self):
+        self.mem_player.stop()
+        self.mem_play_btn.config(text="循环执行", bg="#2563EB")
+        self._set_status("已停止循环执行")
+
+    def _memory_execute_step(self, step, index):
+        """循环执行引擎每一步的回调（后台线程）：发真机指令 + 请求 UI 更新。
+
+        串口发送在后台执行线程（有串口锁保护）；UI 更新请求放入线程安全队列，
+        由主线程 _poll 消费，避免 tkinter 跨线程调用导致崩溃或显示异常。
+        注意：本回调运行在后台线程，不得访问任何 tkinter 控件/变量。
+        """
+        if step.kind == "gripper":
+            after = int(step.after)
+            method = getattr(step, "method", None) or "value"
+            self._replay_ui_queue.put(("gripper", after, method))
+            if self.reader is None or self.reader.source.demo:
+                return
+            self.reader.source.send_gripper(after, method)
+            return
+        # angle
+        jid = step.joint_id
+        if jid is None or not (1 <= jid <= 6):
+            return
+        after = float(step.after)
+        self._replay_ui_queue.put(("angle", jid, after))
+        if self.reader is None or self.reader.source.demo:
+            return
+        self.reader.source.send_angle(jid, after)
+
+    def _memory_step_angle_ui(self, jid, after):
+        """主线程执行：更新角度显示/进度条/3D 姿态/操作记录（回放步骤）。"""
+        before = self.sent_angles[jid - 1]
+        self._record_op("angle", before, after, joint_id=jid)
+        self.sent_angles[jid - 1] = after
+        self.target_angles[jid - 1] = after
+        self.pose_angles[jid - 1] = after
+        self._sync_angle_display(jid - 1, after)
+        self._draw_bar(self.bar_canvases[jid - 1], after, JOINT_COLORS[jid - 1],
+                       self.profile.display_limit)
+
+    def _memory_step_gripper_ui(self, after, method="value"):
+        """主线程执行：更新夹爪显示/操作记录（回放步骤）。"""
+        before = int(self.sent_gripper)
+        self._record_op("gripper", before, after, method=method)
+        self.sent_gripper = after
+        self._apply_gripper_value(after)
+
+    def _memory_delete(self):
+        name = self.mem_box.get() if self.mem_box else ""
+        if not name:
+            self._set_status("没有可删除的记忆项")
+            return
+        if self.mem_store.delete(name):
+            self._refresh_mem_box()
+            names = self.mem_store.names()
+            self.mem_box.set(names[0] if names else "")
+            self._set_status("已删除记忆「{}」".format(name))
+        else:
+            self._set_status("删除失败：记忆「{}」不存在".format(name))
+
+    def _memory_rename(self):
+        name = self.mem_box.get() if self.mem_box else ""
+        if not name:
+            self._set_status("没有可重命名的记忆项")
+            return
+        mem = self.mem_store.get(name)
+        if mem is None:
+            return
+        new_name = self._memory_ask_name("重命名「{}」".format(name))
+        if not new_name or new_name == name:
+            return
+        self.mem_store.upsert(new_name, mem.steps)
+        self.mem_store.delete(name)
+        self._refresh_mem_box()
+        self.mem_box.set(new_name)
+        self._set_status("已重命名为「{}」".format(new_name))
+
     # ---- 操作记录与回滚
-    def _record_op(self, kind, before, after, joint_id=None):
+    def _record_op(self, kind, before, after, joint_id=None, method=None):
         """记录一次操作。
 
         kind='angle'：before/after 为角度值，joint_id 为关节号 1~6；
-        kind='gripper'：before/after 为夹爪开度 0~100。
+        kind='gripper'：before/after 为夹爪目标值，method 区分发送方式：
+            method='value'（默认）→ set_gripper_value(0~100) 精细开度；
+            method='state'          → set_gripper_state(0 张 / 1 合 / 254 释放)。
         """
         rec = {
             "time": time.strftime("%H:%M:%S"),
@@ -1254,8 +1785,12 @@ class MonitorApp(tk.Tk):
             "before": before,
             "after": after,
             "joint_id": joint_id,
+            "method": method if method else ("value" if kind == "gripper" else None),
         }
         self.op_history.append(rec)
+        # 录制中：把新操作同步追加到录制缓冲区（记忆功能）
+        if self._recording:
+            self._rec_buf.append(memory.MemoryStep.from_op(rec))
         # 新操作使重做链失效
         self.redo_stack.clear()
         self._update_redo_btn()
@@ -1330,14 +1865,14 @@ class MonitorApp(tk.Tk):
         self.sent_angles[joint_id - 1] = target
         self.target_angles[joint_id - 1] = target
         self.pose_angles[joint_id - 1] = target
-        self.value_labels[joint_id - 1].config(text="{:+.2f}".format(target))
+        self._sync_angle_display(joint_id - 1, target)
         self._draw_bar(self.bar_canvases[joint_id - 1], target,
                        JOINT_COLORS[joint_id - 1], self.profile.display_limit)
 
     def _apply_op_value(self, rec, target):
         """把 rec 对应关节/夹爪驱动到 target 值（发送指令 + 更新界面）。成功返回 True。"""
         if rec["kind"] == "gripper":
-            res = self.reader.source.set_gripper_value(int(target))
+            res = self.reader.source.send_gripper(int(target), rec.get("method", "value"))
             if res is None:
                 self._apply_local_value(rec, target)
                 return True
@@ -1384,60 +1919,88 @@ class MonitorApp(tk.Tk):
             return None
         return sel[0]
 
-    def _rollback_to_selection(self):
-        """回退到选中处：撤销选中步及之后的所有操作，回到该步之前的状态。"""
+    # ---- 往复循环（正→反→正…来回执行选中步骤）
+    def _toggle_pingpong(self):
+        """点击「往复循环」按钮：未运行时启动，运行中则停止。"""
+        if self.pingpong_player.running:
+            self._stop_pingpong()
+            return
+        # 收集要往复执行的步骤：优先用多选；未多选则取选中项到最后一步
+        steps, index = self._pingpong_steps()
+        if not steps:
+            self._set_status("请先在操作记录里选中要循环的步骤")
+            return
+        self._set_status("往复循环启动：{} 步（正→反往复）".format(len(steps)))
+        self._update_pingpong_btn()
+        self.pingpong_player.start(steps)
+
+    def _pingpong_steps(self):
+        """确定往复循环要执行的步骤序列。
+
+        规则：若列表有多选，按时间顺序取多选的步骤；否则取「选中项到最后一步」。
+        返回 (steps 列表, 起始索引)。
+        """
+        if not self.op_history:
+            return [], -1
+        sel = self.op_listbox.curselection()
+        if len(sel) >= 2:
+            # 多选：按索引排序，保证按时间先后执行
+            idxs = sorted(sel)
+            return [self.op_history[i] for i in idxs], idxs[0]
         index = self._get_selection_index()
         if index is None:
-            return
-        self._rollback_to(index)
+            return [], -1
+        return self.op_history[index:], index
 
-    def _replay_from_selection(self):
-        """从选中处重放：顺序重放选中步及之后的所有操作。"""
-        index = self._get_selection_index()
-        if index is None:
-            return
-        self._replay_from(index)
+    def _pingpong_step(self, rec, index, forward):
+        """往复循环每一步的回调（后台线程）：发真机指令 + 请求 UI 更新。
 
-    def _rollback_to(self, index):
-        """逆序撤销 index..n-1 步，回到「第 index 步之前」的状态。"""
-        n = len(self.op_history)
-        if index < 0 or index >= n:
-            self._set_status("选中的记录不存在")
-            return
-        demo = self.demo_var.get() or self.reader is None
-        for j in range(n - 1, index - 1, -1):
-            rec = self.op_history[j]
-            if demo:
-                self._apply_local_value(rec, rec["before"])
-            else:
-                if not self._apply_op_value(rec, rec["before"]):
-                    self._set_status("回退到第 {} 步失败，已中止".format(j + 1))
-                    return
-        if demo:
-            self._set_status("已回退到第 {} 步之前（演示模式，未发送）".format(index + 1))
+        forward=True 驱动到 rec.after（正向），False 回退到 rec.before（反向）。
+        串口发送在后台线程（有串口锁保护）；UI 更新请求放入线程安全队列，
+        由主线程 _poll 消费。本回调运行在后台线程，不得访问 tkinter 控件/变量。
+        """
+        target = rec["after"] if forward else rec["before"]
+        # 把 UI 更新请求投递给主线程（用 pingpong 标记，避免写入操作记录造成列表污染）
+        if rec["kind"] == "gripper":
+            self._replay_ui_queue.put(("pingpong_gripper", int(target)))
         else:
-            self._set_status("已回退到第 {} 步之前".format(index + 1))
-
-    def _replay_from(self, index):
-        """顺序重放 index..n-1 步的 after 值。"""
-        n = len(self.op_history)
-        if index < 0 or index >= n:
-            self._set_status("选中的记录不存在")
+            self._replay_ui_queue.put(("pingpong_angle", rec["joint_id"], float(target)))
+        # 真机模式：发送指令（演示模式/无驱动则只更新本地显示）
+        if self.reader is None or self.reader.source.demo:
             return
-        demo = self.demo_var.get() or self.reader is None
-        for j in range(index, n):
-            rec = self.op_history[j]
-            if demo:
-                self._apply_local_value(rec, rec["after"])
-            else:
-                if not self._apply_op_value(rec, rec["after"]):
-                    self._set_status("重放第 {} 步失败，已中止".format(j + 1))
-                    return
-        if demo:
-            self._set_status("已从第 {} 步重放 {} 步（演示模式，未发送）".format(
-                index + 1, n - index))
+        if rec["kind"] == "gripper":
+            self.reader.source.send_gripper(int(target), rec.get("method", "value"))
         else:
-            self._set_status("已从第 {} 步重放 {} 步".format(index + 1, n - index))
+            self.reader.source.send_angle(rec["joint_id"], float(target))
+
+    def _stop_pingpong(self):
+        """停止往复循环。"""
+        self.pingpong_player.stop()
+        self._update_pingpong_btn()
+        self._set_status("往复循环已停止")
+
+    def _pingpong_step_ui(self, jid, val):
+        """主线程执行：更新某关节角度显示/进度条/3D 姿态（不写操作记录）。"""
+        self.sent_angles[jid - 1] = val
+        self.target_angles[jid - 1] = val
+        self.pose_angles[jid - 1] = val
+        self._sync_angle_display(jid - 1, val)
+        self._draw_bar(self.bar_canvases[jid - 1], val, JOINT_COLORS[jid - 1],
+                       self.profile.display_limit)
+
+    def _pingpong_step_gripper_ui(self, val):
+        """主线程执行：更新夹爪显示（不写操作记录）。"""
+        self.sent_gripper = int(val)
+        self._apply_gripper_value(int(val))
+
+    def _update_pingpong_btn(self):
+        """根据往复循环运行状态更新按钮文案/颜色。"""
+        if self.pingpong_btn is None:
+            return
+        if self.pingpong_player.running:
+            self.pingpong_btn.config(text="停止循环", bg="#DC2626")
+        else:
+            self.pingpong_btn.config(text="往复循环", bg="#0891B2")
 
     def _draw_trend(self):
         c = self.trend
@@ -1507,6 +2070,18 @@ class MonitorApp(tk.Tk):
         return sc, ox, oy
 
     def _draw_pose(self, a, active=-1):
+        """重绘 3D 姿态视图：正运动学 → 投影 → 按深度排序绘制（画家算法）。
+
+        流程：
+        1) build_arm(a) 算出所有连杆/关节的 3D 世界坐标；
+        2) _fit_pose() 根据所有点的包围盒自动缩放居中，保证机械臂完整可见；
+        3) 把每个图元（连杆、轴环、关节点…）投影成 2D 并记录「平均深度」；
+        4) 按深度「远→近」排序后绘制——即画家算法：先画远的再画近的，
+           近的覆盖远的，无需真正的 3D 深度缓冲。
+
+        关节编号文字不参与深度排序，始终最后画在最上层。
+        active 是高亮的关节索引（逐关节演示时标出当前活动的关节）。
+        """
         c = self.pose
         c.delete("all")
         W, H = c.winfo_width(), c.winfo_height()
@@ -1617,6 +2192,12 @@ class MonitorApp(tk.Tk):
 
     def _on_close(self):
         self._stop()
+        # 停止循环执行，避免后台线程在窗口关闭后继续发指令
+        if getattr(self, "mem_player", None) is not None:
+            self.mem_player.stop()
+        # 同步停止往复循环
+        if getattr(self, "pingpong_player", None) is not None:
+            self.pingpong_player.stop()
         if self.p340_view is not None:
             self.p340_view.close()
         if self.reader is not None:
@@ -1626,6 +2207,18 @@ class MonitorApp(tk.Tk):
 
 # ---------------------------------------------------------------- 入口
 def selftest():
+    """无界面自检：不启动 GUI，逐个验证核心模块的数学正确性并打印结果。
+
+    覆盖内容：
+      - 四个演示预设都能产出合法的 6 个角度；
+      - 演示数据源 read() 正常；
+      - build_arm() 正运动学：连杆/关节数量正确、旋转矩阵正交；
+      - project() 投影结果有限；
+      - lerp_angles() 插值收敛且 ±180° 走最短路径；
+      - 关节轴向几何约束（腕部三轴两两垂直、肩肘共面等）；
+      - 320 / P340 型号适配层、限位判断、P340 面板。
+    全部通过时打印 SELFTEST_OK。运行方式：python joint_monitor.py --selftest
+    """
     src = AngleSource("", 115200, demo=True)
     src.open()
     for preset in DEMO_PRESETS:
@@ -1739,6 +2332,11 @@ def selftest():
         p340.driver_class, p340.dof, p340.dof_options))
     print("PROFILE_OK keys={} 320_driver={} geom_scale={} limits_ok=True".format(
         profiles.model_keys(), p320.driver_class, p320.geom_scale))
+
+    # 新增：动作记忆功能自检（280 M5 记忆功能：记录步骤 → 选择栏 → 循环执行）
+    assert memory.memory_selftest(), "记忆模块自检失败"
+    print("MEMORY_OK store=json player=loop record=steps")
+
     print("SELFTEST_OK")
 
 
@@ -1817,15 +2415,15 @@ def pose_test():
             assert app.trend.winfo_width() > 40, "趋势画布未获得尺寸"
             areas.append(app.pose.winfo_width() * app.pose.winfo_height())
             body_bottom = app.body.winfo_rooty() + app.body.winfo_height()
-            clip_f3 = app.f3.winfo_rooty() + app.f3.winfo_height() - body_bottom
+            clip_f4 = app.op_frame.winfo_rooty() + app.op_frame.winfo_height() - body_bottom
             clip_tip = app.tip_label.winfo_rooty() + app.tip_label.winfo_height() - body_bottom
-            assert clip_f3 <= 2 and clip_tip <= 2, \
-                "内容被裁切 f3={:+.0f} tip={:+.0f}".format(clip_f3, clip_tip)
-            clips.append((int(clip_f3), int(clip_tip)))
+            assert clip_f4 <= 2 and clip_tip <= 2, \
+                "内容被裁切 op={:+.0f} tip={:+.0f}".format(clip_f4, clip_tip)
+            clips.append((int(clip_f4), int(clip_tip)))
             # 非滚动场景下右列底边应与主区底边对齐（留白 <=40px）
             if app.body.winfo_height() <= app.host_canvas.winfo_height() + 2:
-                assert clip_f3 >= -40, "右列未与主区底部对齐 gap={:.0f}px".format(-clip_f3)
-                aligned.append(int(clip_f3))
+                assert clip_f4 >= -40, "右列未与主区底部对齐 gap={:.0f}px".format(-clip_f4)
+                aligned.append(int(clip_f4))
             app._fit_snap = True
             app._draw_pose(samples[1])
             app._draw_trend()
@@ -1839,7 +2437,7 @@ def pose_test():
                 app.right_frame.winfo_width()))
         assert len(set(pose_heights)) > 1, "画布高度未随窗口高度变化"
         print("VERTICAL_OK distinct_heights={}".format(sorted(set(pose_heights))))
-        print("CLIP_OK no_overflow cases={} worst_f3={} worst_tip={}".format(
+        print("CLIP_OK no_overflow cases={} worst_op={} worst_tip={}".format(
             len(clips), max(c[0] for c in clips), max(c[1] for c in clips)))
         print("TOOLBAR_OK single_row cases={} min_slack={}".format(
             len(bars), min(a - r for r, a in bars)))
@@ -1857,6 +2455,11 @@ def pose_test():
 
 
 def main():
+    """程序入口：解析命令行参数，决定进自检还是启动 GUI。
+
+    默认（无参数）→ 启动 MonitorApp 主窗口；
+    --selftest  → 跑无界面自检后退出（打包/发布前快速验证用）。
+    """
     ap = argparse.ArgumentParser(
         description="myCobot 280 / 320 M5 与 ultraArm P340 关节实时监控")
     ap.add_argument("--model", default=profiles.DEFAULT_MODEL, choices=profiles.model_keys(),
