@@ -711,8 +711,10 @@ class MonitorApp(tk.Tk):
             return
         w = max(840, self.host_canvas.winfo_width())
         avail = max(360, self.host_canvas.winfo_height())
-        # 固定 560 作为最小可用高度：再矮就滚动，而不是把画面+日志压成一条缝
-        need = max(avail, 560)
+        # 面板自然高（画面 200 + 日志 3 行 ≈ 600）；取自然高与 680 的较小值，
+        # 再矮就滚动，而不是把画面 + 日志压成一条缝、把校准行裁掉。
+        natural = max(600, min(self.sorting_view.winfo_reqheight(), 680))
+        need = max(avail, natural)
         self.host_canvas.itemconfig(self._body_win, width=w, height=need)
         self.host_canvas.configure(scrollregion=(0, 0, w, need))
         show = need > avail + 2

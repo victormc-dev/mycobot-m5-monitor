@@ -41,6 +41,7 @@ def build_main():
         "--hidden-import", "p340_sorting.protocol",
         "--hidden-import", "p340_sorting.vision",
         "--hidden-import", "p340_sorting.arms",
+        "--hidden-import", "p340_sorting.calibration",
         "--hidden-import", "p340_sorting.flow",
         "--hidden-import", "PIL.ImageTk",
         str(ROOT / "joint_monitor.py"),

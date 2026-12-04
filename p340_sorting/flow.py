@@ -24,7 +24,7 @@ import traceback
 from dataclasses import dataclass, field
 
 from p340_sorting import arms as arms_mod
-from p340_sorting import protocol, vision
+from p340_sorting import calibration, protocol, vision
 from p340_sorting.arms import SortingError, SortingStopped
 
 
@@ -41,6 +41,8 @@ class SortingConfig:
     feed_pump_y: float = -10.0
     stack_pump_x: float = 0.0      # 码垛吸盘补偿（原版 0/0）
     stack_pump_y: float = 0.0
+    feed_coords0: tuple = ()       # 中心校准结果（拆垛）：画面中心对应的臂坐标 [x,y,z,yaw]
+    stack_coords0: tuple = ()      # 中心校准结果（码垛）
     arm_speed: int = 150           # 原版 robot_speed=150
     belt_speed: int = 100          # 原版 open_conveyor(100)
     belt_run_sec: float = 7.0      # 24V 电源 7s；12V 改 5s（原版注释）
@@ -147,13 +149,21 @@ class SortingFlow:
         if self.feed is None:
             self.feed = arms_mod.FeedArm(cfg.feed_port, speed=cfg.arm_speed,
                                         pump_wait=cfg.pump_wait, dry_run=cfg.dry_run,
-                                        log=self.log, should_stop=self.should_stop)
+                                        log=self.log, should_stop=self.should_stop,
+                                        coords0=cfg.feed_coords0 or None)
+            self.log("拆垛抓取基准：" + (
+                "coords0 " + calibration.fmt_coords(cfg.feed_coords0)
+                if cfg.feed_coords0 else "原版示教值 pick（未做中心校准）"))
         if self.stack is None:
             self.stack = arms_mod.StackArm(cfg.stack_port, speed=cfg.arm_speed,
                                            pump_wait=cfg.pump_wait, dry_run=cfg.dry_run,
                                            log=self.log, should_stop=self.should_stop,
                                            x_shift=cfg.stack_x_shift,
-                                           y_shift=cfg.stack_y_shift)
+                                           y_shift=cfg.stack_y_shift,
+                                           coords0=cfg.stack_coords0 or None)
+            self.log("码垛抓取基准：" + (
+                "coords0 " + calibration.fmt_coords(cfg.stack_coords0)
+                if cfg.stack_coords0 else "原版示教值 grab（未做中心校准）"))
         self._owns_devices = True
         if self.feed_cam is None:
             if cfg.dry_run:

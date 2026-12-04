@@ -9,8 +9,9 @@
 
 相机画面直接嵌在界面里（Canvas + PIL），不用另开 cv2 窗口：
   · 绿色十字 = 画面几何中心；黄色十字 = 校准中心（可点画面任意处设定）
-  · 红点 = 当前识别到的 ArUco 码中心，右上角实时显示与校准中心的像素/毫米偏差
-  · 「校准吸盘中心」按当前偏差反推 pump_x / pump_y，一键填回左列补偿框
+  · 红点 = 当前识别到的 ArUco 码中心，底部实时显示与校准中心的像素/毫米偏差
+  · 中心坐标校准：读臂 M114 绝对坐标 → 减掉视觉偏移 → 得到 coords0（画面中心
+    对应的臂坐标），抓取目标 = coords0 + 视觉偏移，换工位不必逐点示教
 
 所有阻塞操作（回零、识别、整套流程、预览读帧）都在后台线程执行，界面只通过
 queue 收消息，不出现「点一下按钮窗口白掉」的情况；分拣运行中禁用会抢串口的手动按钮。
@@ -30,6 +31,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from p340_sorting import arms as arms_mod
+from p340_sorting import calibration
 from p340_sorting import flow as flow_mod
 from p340_sorting import protocol, vision
 
@@ -53,7 +55,7 @@ FONT_UI = ("Microsoft YaHei UI", 10)
 FONT_UI_B = ("Microsoft YaHei UI", 10, "bold")
 FONT_SMALL = ("Microsoft YaHei UI", 9)
 FONT_TINY = ("Microsoft YaHei UI", 8)
-FONT_MONO = ("Consolas", 9)
+FONT_MONO = ("Consolas", 8)
 
 LOG_MAX = 400          # 日志保留行数，超出丢弃最旧的
 
@@ -83,8 +85,10 @@ class SortingPanel(tk.Frame):
         self._img_size = (1280, 720)
         self._fps = 0.0
 
-        # 中心坐标校准：按相机序号存 (u, v)，持久化到 sorting_calib.json
-        self.calib = self._load_calib()
+        # 中心坐标校准：按相机序号存校准中心 (u, v)；coords0 按臂存 4 元坐标
+        self.calib, self.coords0 = self._load_calib()
+        self._arm_xyz = None                    # 最近一次「读臂坐标」的结果
+        self._arm_from = ""                     # 读的是哪条臂（feed / stack）
         self._pick_mode = False                 # True = 下一次点击画面即设校准中心
 
         self._build()
@@ -280,7 +284,7 @@ class SortingPanel(tk.Frame):
                                      fg=MUTED, font=FONT_TINY)
         self.preview_info.pack(side="right")
 
-        self.canvas = tk.Canvas(card, bg="#0B1220", height=240, highlightthickness=0,
+        self.canvas = tk.Canvas(card, bg="#0B1220", height=200, highlightthickness=0,
                                 cursor="crosshair")
         self.canvas.grid(row=1, column=0, sticky="nsew", padx=10)
         self.canvas.bind("<Button-1>", self._on_canvas_click)
@@ -292,13 +296,17 @@ class SortingPanel(tk.Frame):
         self.calib_label = tk.Label(foot, text="校准中心：画面中心（未设）", bg=CARD, fg=MUTED,
                                     font=FONT_TINY, anchor="w")
         self.calib_label.pack(fill="x")
+        self.coords0_label = tk.Label(foot, text="coords0：未校准（读臂坐标 → 算中心）",
+                                      bg=CARD, fg=MUTED, font=FONT_TINY, anchor="w")
+        self.coords0_label.pack(fill="x")
         btns = tk.Frame(foot, bg=CARD)
         btns.pack(fill="x", pady=(2, 0))
-        for text, cmd in (("校准吸盘中心", self._calib_apply_pump),
+        for text, cmd in (("读臂坐标", self._read_arm_coords),
+                          ("算 coords0", self._calib_solve_coords0),
                           ("清除", self._calib_clear),
-                          ("设为画面中心", self._calib_frame_center)):
+                          ("设为中心", self._calib_frame_center)):
             tk.Button(btns, text=text, command=cmd, font=FONT_TINY, bg="#EDF1F6", fg=TEXT,
-                      relief="flat", padx=6, pady=1).pack(side="right", padx=2)
+                      relief="flat", padx=5, pady=1).pack(side="left", padx=(0, 3))
 
     def _canvas_hint(self):
         self.canvas.delete("hint")
@@ -315,10 +323,11 @@ class SortingPanel(tk.Frame):
         tk.Button(head, text="清空", command=self._clear_log, font=FONT_TINY, relief="flat",
                   bg="#EDF1F6", fg=TEXT, padx=6).pack(side="right")
         wrap = tk.Frame(card, bg=CARD)
-        wrap.pack(fill="x", padx=10, pady=(0, 8))
+        wrap.pack(fill="x", padx=10, pady=(0, 6))
         self.log_text = tk.Text(wrap, height=3, width=40, bg="#0F172A", fg="#E2E8F0",
                                 insertbackground="#E2E8F0", font=FONT_MONO,
-                                relief="flat", wrap="word", state="disabled")
+                                relief="flat", wrap="word", state="disabled",
+                                padx=3, pady=0, borderwidth=0, highlightthickness=0)
         vsb = ttk.Scrollbar(wrap, orient="vertical", command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=vsb.set)
         vsb.pack(side="right", fill="y")
@@ -372,8 +381,8 @@ class SortingPanel(tk.Frame):
         tk.Frame(box, bg=GRID, height=1).pack(fill="x", padx=12, pady=3)
         tk.Label(box, text="标定提示", bg=CARD, fg=TEXT, font=FONT_SMALL).pack(
             anchor="w", padx=12)
-        tk.Label(box, text="角度/坐标沿用官方套装示教值，换工位必须重新示教；\n"
-                           "相机内参在 p340_sorting/vision.py。",
+        tk.Label(box, text="抓取基准点 = 中列「算 coords0」的结果；未校准\n"
+                           "时回落官方示教值。相机内参在 p340_sorting/vision.py。",
                  bg=CARD, fg=MUTED, font=FONT_TINY, justify="left").pack(
             anchor="w", padx=12, pady=(0, 10))
 
@@ -387,20 +396,42 @@ class SortingPanel(tk.Frame):
         return os.path.join(base, "sorting_calib.json")
 
     def _load_calib(self):
-        """读取历史校准中心；文件坏了就当没有，绝不让它拦住启动。"""
+        """读取校准中心与 coords0；文件坏了就当没有，绝不让它拦住启动。
+
+        兼容旧版格式（顶层就是 {相机序号: [u, v]}）。
+        """
+        empty = ({}, {})
         try:
             with open(self._calib_path(), "r", encoding="utf-8") as fh:
                 raw = json.load(fh)
-            return {int(k): [float(v[0]), float(v[1])] for k, v in raw.items()
-                    if isinstance(v, (list, tuple)) and len(v) == 2}
         except Exception:
-            return {}
+            return empty
+        if not isinstance(raw, dict):
+            return empty
+        centers_raw = raw.get("centers") if "centers" in raw else raw
+        centers = {}
+        for k, v in (centers_raw or {}).items():
+            try:
+                if isinstance(v, (list, tuple)) and len(v) == 2:
+                    centers[int(k)] = [float(v[0]), float(v[1])]
+            except (TypeError, ValueError):
+                continue
+        coords0 = {}
+        for k, v in (raw.get("coords0") or {}).items():
+            try:
+                if isinstance(v, (list, tuple)) and len(v) >= 3:
+                    coords0[str(k)] = [float(x) for x in v[:4]]
+            except (TypeError, ValueError):
+                continue
+        return centers, coords0
 
     def _save_calib(self):
+        payload = {"version": 2,
+                   "centers": {str(k): v for k, v in self.calib.items()},
+                   "coords0": self.coords0}
         try:
             with open(self._calib_path(), "w", encoding="utf-8") as fh:
-                json.dump({str(k): v for k, v in self.calib.items()}, fh,
-                          ensure_ascii=False, indent=1)
+                json.dump(payload, fh, ensure_ascii=False, indent=1)
         except Exception as exc:
             self._log("校准值保存失败：{}".format(exc))
 
@@ -583,36 +614,123 @@ class SortingPanel(tk.Frame):
 
     def _calib_clear(self):
         idx = int(self._cam_index())
+        which = self._which_arm()
+        changed = False
         if idx in self.calib:
             self.calib.pop(idx)
-            self._save_calib()
+            changed = True
             self._log("相机 {} 校准中心已清除（回到画面中心）".format(idx))
+        if which in self.coords0:
+            self.coords0.pop(which)
+            changed = True
+            self._log("{}臂 coords0 已清除（回落原版示教值）".format(self._arm_name()))
+        if changed:
+            self._save_calib()
         self._update_calib_label()
         self._redraw_frame(force=True)
 
-    def _calib_apply_pump(self):
-        """按「木块摆在吸盘正下方」时的偏差反推吸盘补偿，一键覆盖到输入框。
+    def _arm_name(self):
+        return "码垛" if self._which_arm() == "stack" else "拆垛"
 
-        pump 的含义见 vision.ArucoCamera._compensate：x += pump_x，y -= pump_y。
-        木块在光轴右侧 du_mm 而吸盘在光轴左侧，故 pump_x = -du；
-        同理 pump_y = +dv 才能在 y -= pump_y 后归零。**是覆盖不是累加**，
-        重复点不会越点越偏。
+    def _which_arm(self):
+        """预览哪台相机，就用哪条臂做校准（拆垛相机 ↔ 拆垛臂）。"""
+        return "stack" if self.cam_src_var.get() == "码垛相机" else "feed"
+
+    def _arm_port(self):
+        key = "stack" if self._which_arm() == "stack" else "feed"
+        return self.port_vars[key].get().strip()
+
+    def _read_arm_coords(self):
+        """读对应臂的 M114 绝对坐标。
+
+        优先用「连接两臂（调试）」已经打开的串口；没连就临时开一次、读完立刻关，
+        避免和分拣流程抢串口。读之前必须已 G28 回零，否则坐标是上次的残值。
         """
+        if self.flow is not None and self.flow.running:
+            self._log("分拣运行中串口被流程占用，先停止再读坐标")
+            return None
+        which = self._which_arm()
+        name = self._arm_name()
+        arm = self.dbg_stack if which == "stack" else self.dbg_feed
+        robot = getattr(arm, "robot", None) if arm is not None else None
+        tmp = None
+        try:
+            if robot is None:
+                port = self._arm_port()
+                if not port:
+                    self._log("请先在左列选择{}臂串口".format(name))
+                    return None
+                import bootstrap  # noqa: F401  venv 优先，回退 vendor
+                from pymycobot.ultraArm import ultraArm
+                tmp = ultraArm(port)
+                robot = tmp
+            import p340_motion
+            coords = p340_motion.read_coords(robot, timeout=1.2)
+        except Exception as exc:
+            self._log("读{}臂坐标失败：{}: {}".format(name, type(exc).__name__, exc))
+            return None
+        finally:
+            if tmp is not None:
+                try:
+                    tmp._serial_port.close()
+                except Exception:
+                    pass
+        if not coords or len(coords) < 3:
+            self._log("{}臂读坐标无应答：确认已 G28 回零、串口正确、波特率 115200".format(name))
+            return None
+        self._arm_xyz = [round(float(v), 2) for v in coords[:4]]
+        self._arm_from = which
+        self._log("{}臂 M114 读数 = {}".format(name, calibration.fmt_coords(self._arm_xyz)))
+        self._log("  前提：吸盘已贴住码面、第 4 轴已到抓取姿态；否则 coords0 会带上这个偏差")
+        self._update_calib_label()
+        self.on_status("{}臂坐标 {}".format(name, calibration.fmt_coords(self._arm_xyz)))
+        return self._arm_xyz
+
+    def _calib_solve_coords0(self):
+        """视觉相对偏移 + 臂绝对坐标 → coords0（画面中心对应的臂坐标）。
+
+        木块在画面里偏 (Δu, Δv)，臂已移到该木块正上方读到 (X, Y, Z)，
+        则画面中心那一点 = (X − 世界Δx, Y − 世界Δy)。世界偏移的轴与符号由
+        calibration.AXIS_MAP 给出，必须与 actions 里 `bx + x, by - y` /
+        `grab[0] + x, grab[1] + y` 的写法一致。
+        """
+        which = self._which_arm()
+        name = self._arm_name()
         idx = int(self._cam_index())
         off = vision.center_offset(self._marks, self.calib.get(idx), self._img_size)
         if not off:
-            self._log("画面里没有识别到 ArUco 码，先把木块放稳再看")
-            return
-        vx, vy = self._pump_vars()
-        new_x = round(-off["du_mm"], 1)
-        new_y = round(off["dv_mm"], 1)
-        vx.set("{:g}".format(new_x))
-        vy.set("{:g}".format(new_y))
-        self._log("校准吸盘中心：码 #{} 偏差 Δu={:+.1f}px Δv={:+.1f}px ≈ ({:+.2f}, {:+.2f})mm"
-                  .format(off["id"], off["du_px"], off["dv_px"], off["du_mm"], off["dv_mm"]))
-        self._log("  吸盘补偿写为 ({:g}, {:g})；前提是此刻木块正压在吸盘下方".format(
-            new_x, new_y))
-        self.on_status("吸盘补偿已按画面中心校准")
+            self._log("画面里没有识别到 ArUco 码：把木块摆进视野、开画面看清码再算")
+            return None
+        if self._arm_xyz is None or self._arm_from != which:
+            if not self._read_arm_coords():       # 没读过或读的是另一条臂，补读一次
+                return None
+        try:
+            c0 = calibration.solve_coords0(which, self._arm_xyz, off["du_mm"], off["dv_mm"])
+        except ValueError as exc:
+            self._log("算 coords0 失败：{}".format(exc))
+            return None
+        self.coords0[which] = c0
+        self._save_calib()
+        # coords0 已经把「相机轴心 ↔ 吸盘」的系统偏差吸收掉了；pump 补偿再叠一次
+        # 等于重复平移，会让抓取点偏掉，所以校准成功就把该臂补偿归零。
+        vx, vy = ((self.var_stack_px, self.var_stack_py) if which == "stack"
+                  else (self.var_feed_px, self.var_feed_py))
+        old = (self._num(vx, 0.0), self._num(vy, 0.0))
+        if abs(old[0]) > 1e-6 or abs(old[1]) > 1e-6:
+            vx.set("0")
+            vy.set("0")
+            self._log("  吸盘补偿由 ({:g}, {:g}) 归零：偏差已由 coords0 吸收".format(*old))
+        self._log("中心校准（{}臂）码 #{}：".format(name, off["id"]))
+        self._log("  视觉偏差 Δu={:+.1f}px Δv={:+.1f}px ≈ ({:+.2f}, {:+.2f})mm（z={:.0f}mm）"
+                  .format(off["du_px"], off["dv_px"], off["du_mm"], off["dv_mm"], off["z"]))
+        self._log("  映射：{}".format(calibration.AXIS_HINT.get(which, "")))
+        self._log("  coords0 = {}（已保存，开始分拣时作为抓取基准）"
+                  .format(calibration.fmt_coords(c0)))
+        self._log("  校验：该块目标 = {}".format(
+            calibration.fmt_coords(calibration.target_coords(which, c0, off["du_mm"], off["dv_mm"]))))
+        self._update_calib_label()
+        self.on_status("coords0 已写入：" + calibration.fmt_coords(c0))
+        return c0
 
     def _update_calib_label(self):
         idx = int(self._cam_index())
@@ -626,6 +744,21 @@ class SortingPanel(tk.Frame):
             text += "   #{} Δu={:+.1f}px Δv={:+.1f}px ≈ ({:+.2f}, {:+.2f})mm".format(
                 off["id"], off["du_px"], off["dv_px"], off["du_mm"], off["dv_mm"])
         self.calib_label.configure(text=text, fg=TEXT if c else MUTED)
+
+        which = self._which_arm()
+        c0 = self.coords0.get(which)
+        if c0:
+            extra = ""
+            if self._arm_xyz is not None and self._arm_from == which:
+                extra = "   臂读数 {}".format(calibration.fmt_coords(self._arm_xyz))
+            self.coords0_label.configure(
+                text="coords0（{}臂）= {}{}".format(self._arm_name(),
+                                                   calibration.fmt_coords(c0), extra),
+                fg=TEXT)
+        else:
+            self.coords0_label.configure(
+                text="coords0（{}臂）：未校准 — 移臂到木块正上方 → 读臂坐标 → 算 coords0"
+                     .format(self._arm_name()), fg=MUTED)
 
     # ---------------------------------------------------------------- 日志
     def _log(self, text):
@@ -709,6 +842,8 @@ class SortingPanel(tk.Frame):
             feed_pump_y=self._num(self.var_feed_py, -10.0),
             stack_pump_x=self._num(self.var_stack_px, 0.0),
             stack_pump_y=self._num(self.var_stack_py, 0.0),
+            feed_coords0=tuple(self.coords0.get("feed") or ()),
+            stack_coords0=tuple(self.coords0.get("stack") or ()),
             arm_speed=self._num(self.var_arm_speed, 150, int),
             belt_speed=self._num(self.var_belt_speed, 100, int),
             belt_run_sec=self._num(self.var_belt_sec, 7.0),
@@ -734,6 +869,11 @@ class SortingPanel(tk.Frame):
             self._log("无法开始：" + err)
             self.on_status("分拣未开始：" + err)
             return
+        missing = [name for key, name in (("feed", "拆垛"), ("stack", "码垛"))
+                   if not getattr(cfg, key + "_coords0", ())]
+        if missing and not cfg.dry_run:
+            self._log("提示：{}臂未做中心校准，抓取点仍用原版示教值；"
+                      "换过工位请先「读臂坐标 → 算 coords0」".format("、".join(missing)))
         self.flow = flow_mod.SortingFlow(cfg, log=self._log, stats=self._stats)
         if not self.flow.start():
             self._log("流程启动失败，检查参数与设备")
@@ -1003,6 +1143,37 @@ def panel_selftest():
     cfg = panel._collect()
     assert cfg.dry_run and cfg.validate() is None, "演练参数校验失败"
     assert cfg.feed_pump_x == -20.0 and cfg.stack_cam == 1, "默认补偿/相机号错误"
+
+    # 中心校准：视觉偏移 + 臂绝对坐标 → coords0，且往返能还原臂读数
+    import tempfile
+    tmpdir = tempfile.mkdtemp(prefix="mcb_calib_")
+    panel._calib_path = lambda: os.path.join(tmpdir, "calib.json")
+    panel._img_size = (1280, 720)
+    panel.cam_src_var.set("拆垛相机")
+    panel.calib = {2: [640.0, 360.0]}
+    panel._marks = [[3, 700.0, 400.0, 0.0, 0.0, 300.0, None]]
+    panel._arm_xyz = [210.0, 40.0, 60.0, 5.0]
+    panel._arm_from = "feed"
+    c0 = panel._calib_solve_coords0()
+    assert c0 is not None, "coords0 计算失败（画面有码、有臂读数时应成功）"
+    off = vision.center_offset(panel._marks, panel.calib[2], panel._img_size)
+    back = calibration.target_coords("feed", c0, off["du_mm"], off["dv_mm"])
+    assert back[:2] == [210.0, 40.0], "coords0 往返不一致: {}".format(back)
+    cfg = panel._collect()
+    assert tuple(cfg.feed_coords0) == tuple(c0), "coords0 未写入流程参数"
+    assert cfg.stack_coords0 == (), "未校准的码垛臂不应有 coords0"
+    # 清掉临时校准文件，别污染真机配置
+    for name in os.listdir(tmpdir):
+        try:
+            os.remove(os.path.join(tmpdir, name))
+        except OSError:
+            pass
+    try:
+        os.rmdir(tmpdir)
+    except OSError:
+        pass
+    panel.calib, panel.coords0 = {}, {}
+    panel._arm_xyz = None
 
     # 日志写入
     panel._append("自检日志")

@@ -11,6 +11,7 @@
     protocol.py  传送带串口协议（0xFF 0xFF 帧 + 校验和），只做收发
     vision.py    ArUco 识别（拆垛多块排序 / 码垛单块 yaw），可选无窗口
     arms.py      ultraArm 动作封装（拆垛臂 / 码垛臂），带 sync 超时保护
+    calibration.py 中心坐标校准（视觉相对偏移 + 臂绝对坐标 → coords0）
     flow.py      分拣流程状态机（后台线程 + 停止事件 + 计数 + 日志回调）
 
 设计原则与主程序一致：纯逻辑层不 import tkinter；tkinter 只在 sorting_panel.py；
@@ -22,14 +23,15 @@
 
 from __future__ import annotations
 
-__all__ = ["protocol", "vision", "arms", "flow", "sorting_selftest"]
+__all__ = ["protocol", "vision", "arms", "calibration", "flow", "sorting_selftest"]
 
 
 def sorting_selftest():
-    """纯软件自检：协议帧 / 排序算法 / 流程停止。无串口、无相机、无界面。"""
-    from p340_sorting import protocol, vision, flow
+    """纯软件自检：协议帧 / 排序算法 / 中心校准 / 流程停止。无串口、无相机、无界面。"""
+    from p340_sorting import protocol, vision, calibration, flow
 
     protocol.protocol_selftest()
     vision.vision_selftest()
+    calibration.calibration_selftest()
     flow.flow_selftest()
     return True

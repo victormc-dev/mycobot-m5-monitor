@@ -11,8 +11,9 @@
    上层负责关泵、停带，机械臂停在当前点（不会带着吸盘乱走）。
 3. **dry_run 演练模式**：只记录指令不碰串口，用于无设备时验证流程与界面。
 
-标定数据全部沿用原版实测值（见 FEED_POINTS / STACK_POINTS）。这些点是按
-官方套装工位量出来的，换桌面/换底座必须重新示教，否则会撞夹具。
+标定数据默认沿用原版实测值（见 FEED_POINTS / STACK_POINTS）；换成界面里算出的
+``coords0`` 后，抓取基准点由「视觉偏移 + 画面中心绝对坐标」推出，换工位只需重做
+一次中心校准，不必逐点示教。没校准就回落到原版数值，行为与旧版一致。
 """
 
 from __future__ import annotations
@@ -232,10 +233,19 @@ class UltraArmBase:
 class FeedArm(UltraArmBase):
     """拆垛臂：从料仓抓一块，经过渡点放到传送带起点。"""
 
-    def __init__(self, port, points=None, **kw):
+    def __init__(self, port, points=None, coords0=None, **kw):
         super().__init__(port, **kw)
         self.p = points or FeedPoints()
+        self.coords0 = list(coords0) if coords0 else None   # 校准后：画面中心对应的臂坐标
         self.count = 0          # 已上料块数，用于判断当前在第几层
+
+    def _base(self):
+        """抓取基准点：校准过用 coords0，否则回落到原版示教值 pick。"""
+        if self.coords0:
+            c = self.coords0
+            return c[0], c[1], c[2], c[3]
+        p = self.p
+        return p.pick[0], p.pick[1], p.pick[2], p.pick[3]
 
     def _layer(self):
         return min(2, max(0, self.count // 6))
@@ -248,11 +258,11 @@ class FeedArm(UltraArmBase):
         坐标映射，这里沿用同名形参与原版调用顺序，改由 flow 负责传参顺序。
         """
         p = self.p
-        bx, by = p.pick[0], p.pick[1]
+        bx, by, bz, byaw = self._base()
         layer = self._layer()
         self.set_angles(p.trans_magazine)
-        self.set_coords([bx + x, by - y, p.z_lift, p.pick[3]])
-        self.set_coords([bx + x, by - y, p.pick[2] - p.layer_z * layer, p.pick[3]])
+        self.set_coords([bx + x, by - y, p.z_lift, byaw])
+        self.set_coords([bx + x, by - y, bz - p.layer_z * layer, byaw])
         self.pump(True)
         time.sleep(self.pump_wait)
         self.set_z(p.z_lift, self.speed_lift)
@@ -269,7 +279,7 @@ class FeedArm(UltraArmBase):
     def retry_to_belt(self, x, y, z):
         """相机漏识别时的兜底：按测得的 z 高度判断层数再抓（原版 Special_handling）。"""
         p = self.p
-        bx, by = p.pick[0], p.pick[1]
+        bx, by, bz, byaw = self._base()
         if 300 < z < 315:
             layer = 0
         elif 330 < z < 350:
@@ -279,8 +289,8 @@ class FeedArm(UltraArmBase):
         else:
             layer = self._layer()
         self.set_angles(p.trans_magazine)
-        self.set_coords([bx + x, by - y, p.z_lift, p.pick[3]])
-        self.set_coords([bx + x, by - y, p.pick[2] - p.layer_z * layer, p.pick[3]])
+        self.set_coords([bx + x, by - y, p.z_lift, byaw])
+        self.set_coords([bx + x, by - y, bz - p.layer_z * layer, byaw])
         self.pump(True)
         time.sleep(self.pump_wait)
         self.set_z(p.z_lift, self.speed_lift)
@@ -298,25 +308,36 @@ class FeedArm(UltraArmBase):
 class StackArm(UltraArmBase):
     """码垛臂：从传送带抓取，按块号落到托盘的 6 槽 × 3 层。"""
 
-    def __init__(self, port, points=None, x_shift=10.0, y_shift=10.0, **kw):
+    def __init__(self, port, points=None, x_shift=10.0, y_shift=10.0,
+                 coords0=None, **kw):
         super().__init__(port, **kw)
         self.p = points or StackPoints()
+        self.coords0 = list(coords0) if coords0 else None   # 校准后：画面中心对应的臂坐标
         self.x_shift = 30.0 + float(x_shift)     # 原版 30 + x_shift
         self.y_shift = -(30.0 + float(y_shift))
         self.layers = [0] * len(STACK_SLOTS)     # 每槽已叠层数（原版 a~f_flag）
         self.count = 0
 
+    def _base(self):
+        """传送带抓取基准点：校准过用 coords0，否则回落到原版示教值 grab。"""
+        if self.coords0:
+            c = self.coords0
+            return c[0], c[1], c[2], c[3]
+        p = self.p
+        return p.grab[0], p.grab[1], p.grab[2], p.grab[3]
+
     def pick(self, x, y, yaw):
         """到传送带上方抓取（原版 move：先抬到 134，再下降到抓取高度）。"""
         p = self.p
-        gx, gy = p.grab[0] + x, p.grab[1] + y
+        bx, by, bz, byaw = self._base()
+        gx, gy = bx + x, by + y
         self.set_angles(p.home)
         self.set_coords([gx, gy, p.z_lift, yaw], self.speed_lift)
-        self.set_coords([gx, gy, p.grab[2], yaw], self.speed_lift)
+        self.set_coords([gx, gy, bz, yaw], self.speed_lift)
         self.pump(True)
         time.sleep(self.pump_wait)
         self.set_z(p.z_lift, self.speed_lift)
-        self.set_coords([gx, gy, p.z_lift, p.grab[3]], self.speed_lift)
+        self.set_coords([gx, gy, p.z_lift, byaw], self.speed_lift)
         return True
 
     def slot_of(self, block_id):
