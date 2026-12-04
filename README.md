@@ -1,6 +1,6 @@
 # myCobot M5 Monitor
 
-**myCobot 280 / 320 M5 六轴关节监控 + ultraArm P340 四轴码垛臂监控**。一套界面、一套代码，支持 **280 M5（默认）**、**320 M5**、**ultraArm P340** 三个型号；界面左列「机械臂型号」选择卡可随时切换。
+**myCobot 280 / 320 M5 六轴关节监控 + ultraArm P340 四轴码垛臂监控 + 传送带分拣**。一套界面、一套代码，支持 **280 M5（默认）**、**320 M5**、**ultraArm P340** 三个型号；界面左列「机械臂型号」选择卡可随时切换。顶部「板块」条另有**传送带分拣**（双 ultraArm + 传送带 + 双 ArUco 相机），见第三节。
 
 > 仓库已由 `mycobot-280-m5-monitor` 更名为 **[mycobot-m5-monitor](https://github.com/victormc-dev/mycobot-m5-monitor)**。GitHub 自动重定向旧链接；已有本地克隆可执行
 > `git remote set-url origin https://github.com/victormc-dev/mycobot-m5-monitor.git`
@@ -108,23 +108,52 @@ Windows 下把 `python` 换成 `.\.venv\Scripts\python.exe`；一键建环境仍
 `set_gpio_state()` / `power_on()` 内部的 `_respone()` 在队列积压时会 `while True`
 死等，会把采集线程卡死。
 
-## 三、文件与文档
+## 三、传送带分拣板块
+
+顶部「板块」条新增第二个板块：**传送带分拣**（整合官方 ultraArm 分拣套装，
+原版留档在 `reference/P340Sorting_Completed/`）。它与关节监控共用一个主区，
+切换不销毁对方状态——分拣跑到一半切回监控看读数，回来作业还在跑。
+
+```powershell
+.\.venv\Scripts\python.exe joint_monitor.py --board sorting   # 直接进分拣板块
+.\.venv\Scripts\python.exe joint_monitor.py --sorting-test    # 无设备自检
+```
+
+三列：**左**设备与参数（3 串口 / 2 相机 / 吸盘补偿 / 速度 / 目标块数）、
+**中**启停 + 进度 + 实时日志、**右**手动调试（传送带开关 / 两臂回零 / 吸泵 / 单帧识别）。
+
+| 要点 | 说明 |
+|---|---|
+| 流程 | 拆垛相机识别 6 块 → 逐块吸放到传送带 → 开带 7s（12V 电源改 5s）→ 码垛相机识别位姿 → 抓取并按块号落入托盘 6 槽 × 3 层 |
+| 依赖 | 视觉需 `opencv-python` + `numpy`（**可选安装**，缺了只是分拣不可用，监控照常启动） |
+| 停止 | 当前动作收尾后生效，`finally` 兜底关泵 + 停带，不留「人走了带还在转」 |
+| 演练 | 勾「演练模式」不发任何串口指令，空跑全流程核对参数 |
+| 标定 | 角度/坐标沿用原版示教值，换工位必须重示教；详见 `README_SORTING.md` |
+
+相比原版 demo 修掉的坑：`Serial.write(list)` 在 pyserial 3.x 会抛 `TypeError`
+（表现为**一条指令都发不出去**）、`ua.sync()` 无应答时永久卡死线程、没有停止按钮、
+`cv.imshow` 阻塞取图、`pose` 为 `None` 时直接 IndexError。细节见 `README_SORTING.md` 第四节。
+
+## 四、文件与文档
 
 | 文件 | 说明 |
 |---|---|
-| `joint_monitor.py` | 主程序：三列界面、**左列型号选择卡**、六轴 3D 姿态、角度条 / 趋势、自检 |
+| `joint_monitor.py` | 主程序：**顶部板块条**、三列界面、左列型号选择卡、六轴 3D 姿态、角度条 / 趋势、自检 |
 | `robot_profiles.py` | **型号真源**：三型号规格、驱动工厂、关节限位、读数接口、几何缩放、文案 |
 | `p340_view.py` | **P340 四轴面板**：角度条拖动发指令、回零门禁、吸泵 / 阻尼锁定开关、操作记录撤销重做、趋势 / 坐标 / 3D 姿态、3-4 轴切换 |
 | `p340_motion.py` | **P340 运动层**：回零门禁、相对增量规划、限位裁剪、软件角度模型、吸泵 / 锁轴指令封装、纯逻辑自检 |
+| `sorting_panel.py` | **传送带分拣板块界面**：三列配置 / 日志 / 手动调试、演练模式、单帧识别 |
+| `p340_sorting/` | **分拣逻辑包**：`protocol.py` 传送带帧协议、`vision.py` ArUco、`arms.py` 两臂动作、`flow.py` 流程状态机 |
 | `check_env.py` | 依赖检查、串口扫描、可选联机只读测试（按型号选读数接口） |
 | `start_monitor.command` | **macOS 一键启动器**：双击启用 / `--model` / `--setup` / `--check` / `--dry-run` |
 | `examples/01~03` | 六轴示例：LED / 读角度 / 回零摆动（仅 280/320） |
 | `examples/04_p340_read_angles.py` | P340 专属只读角度 / 坐标示例 |
-| `README_320.md` / `README_P340.md` | 320 / P340 适配说明：参数对照、官方来源、边界与回滚 |
+| `README_320.md` / `README_P340.md` / `README_SORTING.md` | 320 / P340 / 分拣板块说明：参数对照、官方来源、边界与回滚 |
 | `backup_280_original/` / `backup_before_p340/` | 两轮适配前的文件备份 |
+| `reference/P340Sorting_Completed/` | **分拣套装原版源码留档**（含 demo、相机、两臂类与测试工具），只作标定与行为对照 |
 | `vendor/` | 离线依赖（含 `mycobot320.py` 与 `ultraArmP340.py`） |
 
-## 四、版本
+## 五、版本
 
 | 版本 | 内容 |
 |---|---|

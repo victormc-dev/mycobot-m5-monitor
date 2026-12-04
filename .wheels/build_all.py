@@ -35,6 +35,13 @@ def build_main():
         "--hidden-import", "pymycobot.mycobot320",
         "--hidden-import", "pymycobot.ultraArmP340",
         "--hidden-import", "pymycobot.ultraArm",
+        # 分拣板块是懒加载（切换到板块才 import），显式声明避免打包漏文件
+        "--hidden-import", "sorting_panel",
+        "--hidden-import", "p340_sorting",
+        "--hidden-import", "p340_sorting.protocol",
+        "--hidden-import", "p340_sorting.vision",
+        "--hidden-import", "p340_sorting.arms",
+        "--hidden-import", "p340_sorting.flow",
         str(ROOT / "joint_monitor.py"),
     ]
     run(cmd, ROOT)

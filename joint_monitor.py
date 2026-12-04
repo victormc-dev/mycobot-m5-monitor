@@ -532,11 +532,15 @@ class MonitorApp(tk.Tk):
       _animate() 约 30 FPS —— 独立插值并重绘 3D 视图，画面更流畅。
     """
 
-    def __init__(self, model=profiles.DEFAULT_MODEL):
+    def __init__(self, model=profiles.DEFAULT_MODEL, board="monitor"):
         super().__init__()
         self.profile = profiles.get_profile(model)
         self.model_var = tk.StringVar(value=self.profile.key)   # 选择卡 / 状态栏下拉共用
         self.p340_view = None                                   # 四轴面板，按需创建
+        self.board = "monitor"                                  # 当前板块：monitor / sorting
+        self.board_var = tk.StringVar(value="monitor")
+        self.sorting_view = None                                # 传送带分拣面板，按需创建
+        self._board_btns = {}
         self.title(self._window_title())
         # 初始几何按屏幕工作区自适应，且不超过设计尺寸
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
@@ -604,11 +608,14 @@ class MonitorApp(tk.Tk):
         self._fit_snap = False       # resize 时跳过平滑，立即贴合
         self._resize_job = None
 
+        self._build_boards()
         self._build_toolbar()
         self._build_body()
         self._build_status()
         if self.profile.key == "p340":       # 命令行直接指定 P340
             self._switch_view(self.profile)
+        if board == "sorting":               # 命令行直接进分拣板块
+            self._switch_board("sorting")
         self.bind("<Configure>", self._on_resize)
         self.scan_ports()
         self._draw_pose(self.pose_angles)          # 零位立即可见
@@ -624,7 +631,10 @@ class MonitorApp(tk.Tk):
         """P340 切到独立四轴面板；280/320 用原六轴视图。
 
         仅替换 Canvas window 项，六轴渲染与数据源一律不动。
+        分拣板块占用主区时直接返回，避免切型号把分拣面板顶掉。
         """
+        if self.board != "monitor":
+            return
         if prof.key == "p340":
             # 记忆功能仅用于六轴（280/320），切到四轴前停止循环执行
             if getattr(self, "mem_player", None) is not None and self.mem_player.running:
@@ -643,10 +653,74 @@ class MonitorApp(tk.Tk):
             max(BODY_MIN_H, self.host_canvas.winfo_height())))
 
     # ---- 布局
+    def _build_boards(self):
+        """顶部板块条：「关节监控」/「传送带分拣」。
+
+        两个板块共享同一个滚动宿主（host_canvas），切换时只替换 canvas 的
+        window 项，互不销毁对方状态——分拣跑到一半切回监控，回来还在跑。
+        """
+        bar = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=GRID)
+        bar.pack(fill="x", padx=12, pady=(12, 0))
+        tk.Label(bar, text="板块", bg=CARD, fg=MUTED, font=FONT_SMALL).pack(
+            side="left", padx=(10, 6), pady=6)
+        for key, label in (("monitor", "关节监控"), ("sorting", "传送带分拣")):
+            btn = tk.Button(bar, text=label, font=FONT_UI_B, relief="flat",
+                            bg="#EDF1F6", fg=TEXT, padx=12, pady=2,
+                            command=lambda k=key: self._switch_board(k))
+            btn.pack(side="left", padx=3, pady=5)
+            self._board_btns[key] = btn
+        self.board_hint = tk.Label(
+            bar, text="分拣板块使用独立串口，与上方监控连接互不影响",
+            bg=CARD, fg=MUTED, font=FONT_TINY)
+        self.board_hint.pack(side="right", padx=10)
+        self._paint_boards()
+
+    def _paint_boards(self):
+        for key, btn in self._board_btns.items():
+            active = (key == self.board)
+            btn.configure(bg="#DBEAFE" if active else "#EDF1F6",
+                          fg="#1D4ED8" if active else TEXT)
+
+    def _switch_board(self, key):
+        """板块切换。只换主区内容，不重建窗口、不打断后台线程。"""
+        if key == self.board:
+            return
+        self.board = key
+        self.board_var.set(key)
+        self._paint_boards()
+        if key == "sorting":
+            if self.sorting_view is None:
+                import sorting_panel
+                self.sorting_view = sorting_panel.SortingPanel(
+                    self.host_canvas, on_status=self._set_status)
+            self.host_canvas.itemconfig(self._body_win, window=self.sorting_view)
+            self._fit_board_height()
+            self._set_status("板块：传送带分拣（选好三个串口后点「开始分拣」）")
+        else:
+            self._switch_view(self.profile)
+            self._set_status("板块：关节监控")
+
+    def _fit_board_height(self):
+        """把分拣面板铺满可视区域；窗口过矮时保留自然高度并启用滚动条，避免裁切。"""
+        if self.board != "sorting" or self.sorting_view is None:
+            return
+        w = max(840, self.host_canvas.winfo_width())
+        avail = max(360, self.host_canvas.winfo_height())
+        need = max(avail, self.sorting_view.winfo_reqheight())
+        self.host_canvas.itemconfig(self._body_win, width=w, height=need)
+        self.host_canvas.configure(scrollregion=(0, 0, w, need))
+        show = need > avail + 2
+        if show != self._vsb_visible:
+            if show:
+                self.vsb.pack(side="right", fill="y", before=self.host_canvas)
+            else:
+                self.vsb.pack_forget()
+            self._vsb_visible = show
+
     def _build_toolbar(self):
         """单行紧凑工具栏；尾部弹性列使按钮靠右，窄窗口下控件不互相挤压。"""
         bar = tk.Frame(self, bg=CARD, bd=0, highlightthickness=1, highlightbackground=GRID)
-        bar.pack(fill="x", padx=12, pady=(12, 8))
+        bar.pack(fill="x", padx=12, pady=(6, 8))
         bar.columnconfigure(10, weight=1)
         self.toolbar = bar
 
@@ -941,6 +1015,10 @@ class MonitorApp(tk.Tk):
         """
         w = max(evt.width, 840)          # 三列 minsize 合计
         avail = max(300, evt.height)
+        if self.board == "sorting":
+            # 分拣板块自带三列网格，按可用区域铺满，不参与六轴高度基准计算
+            self._fit_board_height()
+            return
         if self.profile.key == "p340" and self.p340_view is not None:
             # P340 面板自带三列布局，按可用高度铺满，不参与六轴的高度基准计算
             self.p340_view.fit_height(avail)
@@ -1062,6 +1140,8 @@ class MonitorApp(tk.Tk):
 
         P340 走独立的四轴面板，其余型号统一走 Reader 采样线程。
         """
+        if self.board != "monitor":      # 在分拣板块点连接：先切回监控，避免「点了没反应」
+            self._switch_board("monitor")
         if not self.port_var.get():
             self._set_status("请先点「刷新」选择串口")
             return
@@ -2101,6 +2181,8 @@ class MonitorApp(tk.Tk):
             self.pingpong_player.stop()
         if self.p340_view is not None:
             self.p340_view.close()
+        if self.sorting_view is not None:
+            self.sorting_view.close()      # 停分拣线程 + 关泵停带
         if self.reader is not None:
             self.reader.join(timeout=2.0)
         self.destroy()
@@ -2355,6 +2437,10 @@ def main():
     ap.add_argument("--pose-test", action="store_true", help="创建窗口验证 3D 绘制后退出")
     ap.add_argument("--p340-test", action="store_true",
                     help="创建窗口验证 P340 回零门禁与拖动发指令后退出")
+    ap.add_argument("--sorting-test", action="store_true",
+                    help="无设备验证传送带分拣板块（协议/排序/流程/界面）后退出")
+    ap.add_argument("--board", default="monitor", choices=("monitor", "sorting"),
+                    help="启动时直接进入的板块：monitor 关节监控 / sorting 传送带分拣")
     args = ap.parse_args()
     if args.selftest:
         selftest()
@@ -2367,7 +2453,14 @@ def main():
         assert p340_view.panel_selftest(), "P340 面板自检失败"
         print("P340_PANEL_SELFTEST_OK")
         return 0
-    app = MonitorApp(model=args.model)
+    if args.sorting_test:
+        import sorting_panel
+        from p340_sorting import sorting_selftest
+        assert sorting_selftest(), "分拣逻辑自检失败"
+        assert sorting_panel.panel_selftest(), "分拣面板自检失败"
+        print("SORTING_SELFTEST_OK")
+        return 0
+    app = MonitorApp(model=args.model, board=args.board)
     app.mainloop()
     return 0
 

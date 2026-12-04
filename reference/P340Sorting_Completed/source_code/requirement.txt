@@ -1,0 +1,5 @@
+pymycobot==3.6.8
+opencv-python==4.5.5.62
+opencv-contrib-python==4.5.5.62
+numpy==1.24.2
+pyserial

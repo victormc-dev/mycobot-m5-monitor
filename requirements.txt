@@ -2,3 +2,6 @@
 # 安装：pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 pymycobot==3.9.9
 pyserial==3.5
+
+# 传送带分拣板块（可选）：装了才有视觉分拣，缺了监控与 P340 面板照常启动
+# 视觉：pip install opencv-python numpy -i https://pypi.tuna.tsinghua.edu.cn/simple
