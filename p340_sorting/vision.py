@@ -124,14 +124,22 @@ class ArucoCamera:
                 pass
 
     # ---- 单帧
-    def grab(self):
-        """抓一帧并识别全部码，返回 [[id, x, y, z], ...]（mm，未做吸盘补偿）。"""
+    def read_frame(self):
+        """只取一帧原始 BGR 图，不识别（界面实时画面用，走这条最省 CPU）。"""
         if self.cap is None:
             raise RuntimeError("相机未打开")
-        cv, np = self._cv, self._np
         ok, img = self.cap.read()
         if not ok:
             raise RuntimeError("取图失败，检查相机连接")
+        return img
+
+    def analyze(self, img):
+        """对给定帧做一次识别，返回 (rows, corners, ids)。
+
+        rows 每项 [id, u, v, x, y, z, rvec]：u/v 是**像素中心**（四角均值），
+        x/y/z 是相机坐标 mm。界面拿 u/v 画十字与算中心偏差，拿 x/y/z 做补偿换算。
+        """
+        cv = self._cv
         gray = cv.cvtColor(img, cv.COLOR_BGR2GRAY)
         corners, ids, _ = self.detector.detectMarkers(gray)
         rows = []
@@ -139,18 +147,30 @@ class ArucoCamera:
             for i in range(len(ids)):
                 rvec, tvec = self._solve(corners[i])
                 pos = tvec.flatten()
+                pts = corners[i].reshape(-1, 2)
                 rows.append([int(ids[i][0] if hasattr(ids[i], "__len__") else ids[i]),
+                             round(float(pts[:, 0].mean()), 1),
+                             round(float(pts[:, 1].mean()), 1),
                              round(float(pos[0]) * 1000.0, 2),
                              round(float(pos[1]) * 1000.0, 2),
                              round(float(pos[2]) * 1000.0, 2), rvec])
-            cv.aruco.drawDetectedMarkers(img, corners, ids)
+        return rows, corners, ids
+
+    def grab(self):
+        """抓一帧并识别全部码，返回 [[id, x, y, z, rvec], ...]（mm，未做吸盘补偿）。"""
+        if self.cap is None:
+            raise RuntimeError("相机未打开")
+        img = self.read_frame()
+        rows, corners, ids = self.analyze(img)
+        if corners is not None and len(corners) > 0:
+            self._cv.aruco.drawDetectedMarkers(img, corners, ids)
         if self.preview:
             try:
-                cv.imshow("sorting-camera-{}".format(self.index), img)
-                cv.waitKey(1)
+                self._cv.imshow("sorting-camera-{}".format(self.index), img)
+                self._cv.waitKey(1)
             except Exception:
                 self.preview = False
-        return rows
+        return [[r[0], r[3], r[4], r[5], r[6]] for r in rows]
 
     def _solve(self, corner):
         """solvePnP：替代 opencv 4.7 起移除的 estimatePoseSingleMarkers。"""
@@ -217,6 +237,83 @@ class ArucoCamera:
         rot, _ = cv.Rodrigues(np.reshape(np.array(rvec, dtype=np.float64), (3, 1)))
         euler = cv.RQDecomp3x3(rot)[0]
         return normalize_yaw(euler[2])
+
+
+# ------------------------------------------------------------ 中心校准 / 叠加
+def mm_per_px(z_mm, axis="x"):
+    """像素偏差换算成毫米的比例：z / f（f 取标定内参 fx 或 fy）。
+
+    相机正对工作面时，1 像素 ≈ z/f 毫米。木板在 300mm 处时约 0.36mm/px。
+    """
+    f = CAMERA_MATRIX[0][0] if axis == "x" else CAMERA_MATRIX[1][1]
+    return abs(float(z_mm)) / f
+
+
+def center_offset(rows, calib=None, img_size=None):
+    """算出「校准中心 → 参考码中心」的偏差。
+
+    rows: analyze() 的输出（含 u/v）；calib: (u, v) 校准中心，None 时用画面几何中心；
+    img_size: (宽, 高)，用于缺省中心。
+
+    返回 dict 或 None：{id, u, v, du_px, dv_px, du_mm, dv_mm, z}。
+    参考码取「离校准中心最近」的那块，避免多点时拿错。
+    """
+    if not rows:
+        return None
+    if calib is None:
+        if not img_size:
+            return None
+        calib = (img_size[0] / 2.0, img_size[1] / 2.0)
+    cu, cv_ = float(calib[0]), float(calib[1])
+    ref = min(rows, key=lambda r: (r[1] - cu) ** 2 + (r[2] - cv_) ** 2)
+    du, dv = ref[1] - cu, ref[2] - cv_
+    z = float(ref[5])
+    kx, ky = mm_per_px(z, "x"), mm_per_px(z, "y")
+    return {"id": ref[0], "u": ref[1], "v": ref[2],
+            "du_px": round(du, 1), "dv_px": round(dv, 1),
+            "du_mm": round(du * kx, 2), "dv_mm": round(dv * ky, 2), "z": round(z, 1)}
+
+
+def overlay(img, rows, calib=None, cross=True):
+    """在画面上画：画面中心十字（绿）、校准中心十字（黄）、码中心圆点 + ID（红）。
+
+    直接改传进来的 img（OpenCV BGR），返回同一张图，便于链式调用。
+    """
+    if img is None:
+        return img
+    try:
+        import cv2
+    except ImportError:
+        return img
+    h, w = img.shape[:2]
+    # 叠加大一号：画面缩到 430px 宽时仍看得清（1280 → 430 约 1/3）
+    if cross:
+        cx, cy = w // 2, h // 2
+        cv2.line(img, (cx - 30, cy), (cx + 30, cy), (0, 220, 0), 2)
+        cv2.line(img, (cx, cy - 30), (cx, cy + 30), (0, 220, 0), 2)
+        cv2.putText(img, "frame center", (cx + 36, cy - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 220, 0), 2, cv2.LINE_AA)
+    if calib is not None:
+        u, v = int(calib[0]), int(calib[1])
+        cv2.line(img, (u - 26, v), (u + 26, v), (0, 200, 255), 3)
+        cv2.line(img, (u, v - 26), (u, v + 26), (0, 200, 255), 3)
+        cv2.circle(img, (u, v), 20, (0, 200, 255), 2)
+    for r in rows or ():
+        u, v = int(r[1]), int(r[2])
+        cv2.circle(img, (u, v), 10, (60, 60, 255), -1)
+        cv2.putText(img, "#{}".format(r[0]), (u + 14, v - 12),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (60, 60, 255), 2, cv2.LINE_AA)
+    return img
+
+
+def to_rgb(img):
+    """BGR → RGB（给 PIL / tkinter 用）；没有 cv2 时按通道翻转兜底。"""
+    try:
+        import cv2
+        return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    except ImportError:
+        return img[:, :, ::-1]
+
 
 
 # ---------------------------------------------------------------- 自检

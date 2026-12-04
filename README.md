@@ -1,6 +1,6 @@
 # myCobot M5 Monitor
 
-**myCobot 280 / 320 M5 六轴关节监控 + ultraArm P340 四轴码垛臂监控 + 传送带分拣**。一套界面、一套代码，支持 **280 M5（默认）**、**320 M5**、**ultraArm P340** 三个型号；界面左列「机械臂型号」选择卡可随时切换。顶部「板块」条另有**传送带分拣**（双 ultraArm + 传送带 + 双 ArUco 相机），见第三节。
+**myCobot 280 / 320 M5 六轴关节监控 + ultraArm P340 四轴码垛臂监控 + 传送带分拣**。一套界面、一套代码，支持 **280 M5（默认）**、**320 M5**、**ultraArm P340** 三个型号；界面左列「机械臂型号」选择卡可随时切换。工具栏「板块」下拉另有**传送带分拣**（双 ultraArm + 传送带 + 双 ArUco 相机），见第三节。
 
 > 仓库已由 `mycobot-280-m5-monitor` 更名为 **[mycobot-m5-monitor](https://github.com/victormc-dev/mycobot-m5-monitor)**。GitHub 自动重定向旧链接；已有本地克隆可执行
 > `git remote set-url origin https://github.com/victormc-dev/mycobot-m5-monitor.git`
@@ -110,9 +110,10 @@ Windows 下把 `python` 换成 `.\.venv\Scripts\python.exe`；一键建环境仍
 
 ## 三、传送带分拣板块
 
-顶部「板块」条新增第二个板块：**传送带分拣**（整合官方 ultraArm 分拣套装，
-原版留档在 `reference/P340Sorting_Completed/`）。它与关节监控共用一个主区，
-切换不销毁对方状态——分拣跑到一半切回监控看读数，回来作业还在跑。
+工具栏最左侧的「板块」下拉里新增第二个板块：**传送带分拣**（整合官方 ultraArm 分拣套装，
+原版留档在 `reference/P340Sorting_Completed/`）。板块切换与串口 / 波特率 / 采样同在一行，
+不再单占一条顶栏；两个板块共用一个主区，切换不销毁对方状态——分拣跑到一半切回监控看读数，
+回来作业还在跑。分拣板块下工具栏的监控串口控件变灰，右上按钮变成「回到监控板块」。
 
 ```powershell
 .\.venv\Scripts\python.exe joint_monitor.py --board sorting   # 直接进分拣板块
@@ -120,7 +121,10 @@ Windows 下把 `python` 换成 `.\.venv\Scripts\python.exe`；一键建环境仍
 ```
 
 三列：**左**设备与参数（3 串口 / 2 相机 / 吸盘补偿 / 速度 / 目标块数）、
-**中**启停 + 进度 + 实时日志、**右**手动调试（传送带开关 / 两臂回零 / 吸泵 / 单帧识别）。
+**中**启停 + **相机实时画面（含中心校准）** + 3 行滚动日志、**右**手动调试
+（传送带开关 / 两臂回零 / 吸泵 / 单帧识别）。相机画面直接嵌在界面里：绿十字=画面中心，
+黄十字=校准中心，红点=识别到的码，底部实时显示偏差像素/毫米，点一下按钮就能把偏差
+反推成吸盘补偿。
 
 | 要点 | 说明 |
 |---|---|
@@ -138,12 +142,12 @@ Windows 下把 `python` 换成 `.\.venv\Scripts\python.exe`；一键建环境仍
 
 | 文件 | 说明 |
 |---|---|
-| `joint_monitor.py` | 主程序：**顶部板块条**、三列界面、左列型号选择卡、六轴 3D 姿态、角度条 / 趋势、自检 |
+| `joint_monitor.py` | 主程序：**工具栏板块下拉**、三列界面、左列型号选择卡、六轴 3D 姿态、角度条 / 趋势、自检 |
 | `robot_profiles.py` | **型号真源**：三型号规格、驱动工厂、关节限位、读数接口、几何缩放、文案 |
 | `p340_view.py` | **P340 四轴面板**：角度条拖动发指令、回零门禁、吸泵 / 阻尼锁定开关、操作记录撤销重做、趋势 / 坐标 / 3D 姿态、3-4 轴切换 |
 | `p340_motion.py` | **P340 运动层**：回零门禁、相对增量规划、限位裁剪、软件角度模型、吸泵 / 锁轴指令封装、纯逻辑自检 |
-| `sorting_panel.py` | **传送带分拣板块界面**：三列配置 / 日志 / 手动调试、演练模式、单帧识别 |
-| `p340_sorting/` | **分拣逻辑包**：`protocol.py` 传送带帧协议、`vision.py` ArUco、`arms.py` 两臂动作、`flow.py` 流程状态机 |
+| `sorting_panel.py` | **传送带分拣板块界面**：三列配置 / **内嵌相机画面 + 中心校准** / 日志 / 手动调试、演练模式、单帧识别 |
+| `p340_sorting/` | **分拣逻辑包**：`protocol.py` 传送带帧协议、`vision.py` ArUco + 画面叠加 + 中心偏差、`arms.py` 两臂动作、`flow.py` 流程状态机 |
 | `check_env.py` | 依赖检查、串口扫描、可选联机只读测试（按型号选读数接口） |
 | `start_monitor.command` | **macOS 一键启动器**：双击启用 / `--model` / `--setup` / `--check` / `--dry-run` |
 | `examples/01~03` | 六轴示例：LED / 读角度 / 回零摆动（仅 280/320） |

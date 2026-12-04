@@ -539,8 +539,9 @@ class MonitorApp(tk.Tk):
         self.p340_view = None                                   # 四轴面板，按需创建
         self.board = "monitor"                                  # 当前板块：monitor / sorting
         self.board_var = tk.StringVar(value="monitor")
+        self.board_names = {"monitor": "关节监控", "sorting": "传送带分拣"}
+        self.board_label_var = tk.StringVar(value=self.board_names["monitor"])
         self.sorting_view = None                                # 传送带分拣面板，按需创建
-        self._board_btns = {}
         self.title(self._window_title())
         # 初始几何按屏幕工作区自适应，且不超过设计尺寸
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
@@ -608,7 +609,6 @@ class MonitorApp(tk.Tk):
         self._fit_snap = False       # resize 时跳过平滑，立即贴合
         self._resize_job = None
 
-        self._build_boards()
         self._build_toolbar()
         self._build_body()
         self._build_status()
@@ -653,33 +653,34 @@ class MonitorApp(tk.Tk):
             max(BODY_MIN_H, self.host_canvas.winfo_height())))
 
     # ---- 布局
-    def _build_boards(self):
-        """顶部板块条：「关节监控」/「传送带分拣」。
+    def _on_board_selected(self, _evt=None):
+        """工具栏「板块」下拉：显示名 → 内部 key。"""
+        label = self.board_label_var.get()
+        for key, name in self.board_names.items():
+            if name == label:
+                self._switch_board(key)
+                return
+        self.board_label_var.set(self.board_names[self.board])
 
-        两个板块共享同一个滚动宿主（host_canvas），切换时只替换 canvas 的
-        window 项，互不销毁对方状态——分拣跑到一半切回监控，回来还在跑。
-        """
-        bar = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=GRID)
-        bar.pack(fill="x", padx=12, pady=(12, 0))
-        tk.Label(bar, text="板块", bg=CARD, fg=MUTED, font=FONT_SMALL).pack(
-            side="left", padx=(10, 6), pady=6)
-        for key, label in (("monitor", "关节监控"), ("sorting", "传送带分拣")):
-            btn = tk.Button(bar, text=label, font=FONT_UI_B, relief="flat",
-                            bg="#EDF1F6", fg=TEXT, padx=12, pady=2,
-                            command=lambda k=key: self._switch_board(k))
-            btn.pack(side="left", padx=3, pady=5)
-            self._board_btns[key] = btn
-        self.board_hint = tk.Label(
-            bar, text="分拣板块使用独立串口，与上方监控连接互不影响",
-            bg=CARD, fg=MUTED, font=FONT_TINY)
-        self.board_hint.pack(side="right", padx=10)
-        self._paint_boards()
-
-    def _paint_boards(self):
-        for key, btn in self._board_btns.items():
-            active = (key == self.board)
-            btn.configure(bg="#DBEAFE" if active else "#EDF1F6",
-                          fg="#1D4ED8" if active else TEXT)
+    def _apply_board_toolbar(self):
+        """分拣板块用自己左列的串口，工具栏里的监控连接控件临时禁用避免误点。"""
+        sorting = self.board == "sorting"
+        try:
+            self.port_box.configure(state="disabled" if sorting else "readonly")
+            self.refresh_btn.configure(state="disabled" if sorting else "normal")
+            self.baud_box.configure(state="disabled" if sorting else "normal")
+            self.interval_box.configure(state="disabled" if sorting else "readonly")
+            if sorting:
+                # 分拣板块下监控未连接，按钮改成"回监控"，点了就切回去（_toggle_run 已处理）
+                self.run_btn.configure(text="回到监控板块", bg="#64748B", state="normal")
+            elif self.running:
+                self.run_btn.configure(text="断开机械臂", bg="#DC2626", state="normal")
+            else:
+                self.run_btn.configure(text="连接机械臂", bg="#2563EB", state="normal")
+        except Exception:
+            pass
+        self.board_hint.configure(
+            text="分拣板块：串口与相机在左列设置" if sorting else "")
 
     def _switch_board(self, key):
         """板块切换。只换主区内容，不重建窗口、不打断后台线程。"""
@@ -687,7 +688,8 @@ class MonitorApp(tk.Tk):
             return
         self.board = key
         self.board_var.set(key)
-        self._paint_boards()
+        self.board_label_var.set(self.board_names[key])
+        self._apply_board_toolbar()
         if key == "sorting":
             if self.sorting_view is None:
                 import sorting_panel
@@ -695,8 +697,11 @@ class MonitorApp(tk.Tk):
                     self.host_canvas, on_status=self._set_status)
             self.host_canvas.itemconfig(self._body_win, window=self.sorting_view)
             self._fit_board_height()
+            self.sorting_view.resume_preview()
             self._set_status("板块：传送带分拣（选好三个串口后点「开始分拣」）")
         else:
+            if self.sorting_view is not None:
+                self.sorting_view.pause_preview()    # 切走就停取图，回来再开
             self._switch_view(self.profile)
             self._set_status("板块：关节监控")
 
@@ -706,7 +711,8 @@ class MonitorApp(tk.Tk):
             return
         w = max(840, self.host_canvas.winfo_width())
         avail = max(360, self.host_canvas.winfo_height())
-        need = max(avail, self.sorting_view.winfo_reqheight())
+        # 固定 560 作为最小可用高度：再矮就滚动，而不是把画面+日志压成一条缝
+        need = max(avail, 560)
         self.host_canvas.itemconfig(self._body_win, width=w, height=need)
         self.host_canvas.configure(scrollregion=(0, 0, w, need))
         show = need > avail + 2
@@ -718,36 +724,51 @@ class MonitorApp(tk.Tk):
             self._vsb_visible = show
 
     def _build_toolbar(self):
-        """单行紧凑工具栏；尾部弹性列使按钮靠右，窄窗口下控件不互相挤压。"""
+        """单行工具栏：**板块切换 + 串口族参数 + 连接按钮**同排，不再单独占一条。"""
         bar = tk.Frame(self, bg=CARD, bd=0, highlightthickness=1, highlightbackground=GRID)
-        bar.pack(fill="x", padx=12, pady=(6, 8))
-        bar.columnconfigure(10, weight=1)
+        bar.pack(fill="x", padx=12, pady=(12, 8))
         self.toolbar = bar
 
-        tk.Label(bar, text="串口", bg=CARD, fg=TEXT, font=FONT_UI_B).grid(
-            row=0, column=0, padx=(8, 4), pady=10)
+        tk.Label(bar, text="板块", bg=CARD, fg=TEXT, font=FONT_UI_B).pack(
+            side="left", padx=(8, 4), pady=8)
+        self.board_box = ttk.Combobox(
+            bar, textvariable=self.board_label_var, width=10, state="readonly", font=FONT_UI,
+            values=[self.board_names[k] for k in ("monitor", "sorting")])
+        self.board_box.pack(side="left", padx=(0, 6))
+        self.board_box.bind("<<ComboboxSelected>>", self._on_board_selected)
+
+        tk.Frame(bar, bg=GRID, width=1).pack(side="left", fill="y", padx=6, pady=6)
+
+        tk.Label(bar, text="串口", bg=CARD, fg=TEXT, font=FONT_UI_B).pack(
+            side="left", padx=(4, 4))
         self.port_var = tk.StringVar()
         self.port_box = ttk.Combobox(bar, textvariable=self.port_var, width=11,
                                      state="readonly", font=FONT_UI)
-        self.port_box.grid(row=0, column=1, padx=4)
-        tk.Button(bar, text="刷新", command=self.scan_ports, font=FONT_UI, relief="flat",
-                  bg="#EDF1F6", fg=TEXT, padx=4).grid(row=0, column=2, padx=3)
+        self.port_box.pack(side="left", padx=4)
+        self.refresh_btn = tk.Button(bar, text="刷新", command=self.scan_ports, font=FONT_UI,
+                                     relief="flat", bg="#EDF1F6", fg=TEXT, padx=4)
+        self.refresh_btn.pack(side="left", padx=3)
 
-        tk.Label(bar, text="波特率", bg=CARD, fg=TEXT, font=FONT_UI_B).grid(
-            row=0, column=3, padx=(8, 4))
+        tk.Label(bar, text="波特率", bg=CARD, fg=TEXT, font=FONT_UI_B).pack(
+            side="left", padx=(8, 4))
         self.baud_var = tk.StringVar(value="115200")
-        ttk.Combobox(bar, textvariable=self.baud_var, width=7, font=FONT_UI,
-                     values=("115200", "1000000", "57600", "9600")).grid(row=0, column=4, padx=4)
+        self.baud_box = ttk.Combobox(bar, textvariable=self.baud_var, width=7, font=FONT_UI,
+                                     values=("115200", "1000000", "57600", "9600"))
+        self.baud_box.pack(side="left", padx=4)
 
-        tk.Label(bar, text="采样", bg=CARD, fg=TEXT, font=FONT_UI_B).grid(
-            row=0, column=5, padx=(8, 4))
+        tk.Label(bar, text="采样", bg=CARD, fg=TEXT, font=FONT_UI_B).pack(
+            side="left", padx=(8, 4))
         self.interval_var = tk.StringVar(value="200 ms")
-        ttk.Combobox(bar, textvariable=self.interval_var, width=7, state="readonly", font=FONT_UI,
-                     values=("100 ms", "200 ms", "500 ms", "1000 ms")).grid(row=0, column=6, padx=4)
+        self.interval_box = ttk.Combobox(bar, textvariable=self.interval_var, width=7,
+                                         state="readonly", font=FONT_UI,
+                                         values=("100 ms", "200 ms", "500 ms", "1000 ms"))
+        self.interval_box.pack(side="left", padx=4)
 
         self.run_btn = tk.Button(bar, text="连接机械臂", command=self._toggle_run, font=FONT_UI_B,
                                  bg="#2563EB", fg="white", relief="flat", padx=12, pady=4)
-        self.run_btn.grid(row=0, column=11, padx=(6, 8), pady=8, sticky="e")
+        self.run_btn.pack(side="right", padx=(6, 8), pady=8)
+        self.board_hint = tk.Label(bar, text="", bg=CARD, fg=MUTED, font=FONT_TINY)
+        self.board_hint.pack(side="right", padx=6)
 
     def _build_body(self):
         # 滚动宿主：窗口够大时内容自动铺满，窗口过矮时自动出现纵向滚动条
