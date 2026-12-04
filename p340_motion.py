@@ -10,11 +10,11 @@ P340 是**步进电机 + 开环**结构，官方文档在每一个示例里都�
 
 1. **回零门禁**：上电后 `go_zero()`（G28）之前，关节角/坐标都不可信，任何运动
    指令都不许下发。
-2. **相对坐标**：回零后进入 `set_mode(1)`（G91 相对笛卡尔）模式，拖动角度条下发
-   的是**增量**，不是绝对角。
-3. **不读关节角**：步进电机没有编码器，`get_angles_info()` 在未回零时不可用；
-   因此界面上的关节角一律来自本模块维护的**软件模型**（回零清零 + 指令累加），
-   不再依赖串口读回。
+2. **绝对模式优先**：默认 `set_mode(0)`（G90），`set_angle(id, degree, speed)` 直接发
+   目标角；可切到 `set_mode(1)`（G91）相对增量模式作为备用。
+3. **回零后读串口**：官方 `get_angles_info()`（M12）/ `get_coords_info()`（M114）在
+   回零后可返回正确值。界面显示优先用串口读回值；无应答时才退回本模块的软件模型
+   （回零清零 + 指令累加），显示层用 `--` 提示读回失败。
 
 设计上刻意做成纯逻辑类（不 import tkinter、不碰串口），便于 `--selftest` 用假
 robot 对象验证门禁、限位裁剪与增量计算。
@@ -24,7 +24,7 @@ robot 对象验证门禁、限位裁剪与增量计算。
     m = P340Motion(axes=3, limits_3=(-150, 170), ...)
     m.mark_homed()                       # G28 成功后调用
     target, delta = m.plan(0, 30.0)      # 目标角 -> (裁剪后的目标, 实际增量)
-    robot.set_angle(1, delta, 50)        # 相对下发
+    robot.set_angle(1, target, 50)       # 绝对下发
     m.commit(0, target)                  # 更新软件模型
 """
 
@@ -38,9 +38,9 @@ MAX_STEP_DEG = 45.0      # 单次拖动允许的最大关节增量，防止误�
 MIN_STEP_DEG = 0.05      # 小于该增量视为无操作，避免刷屏与空指令
 DEFAULT_SPEED = 50       # 官方速度范围 0~200 (mm/s)
 
-MODE_REL = "rel"         # G91 相对坐标（默认）
-MODE_ABS = "abs"         # G90 绝对坐标（备用：个别固件把 M10 当绝对角时切这里）
-MODE_LABELS = {MODE_REL: "相对 G91", MODE_ABS: "绝对 G90"}
+MODE_ABS = "abs"         # G90 绝对坐标（默认：拖动条直接发目标角）
+MODE_REL = "rel"         # G91 相对坐标（备用：按增量下发）
+MODE_LABELS = {MODE_ABS: "绝对 G90", MODE_REL: "相对 G91"}
 
 # 外设 / 使能指令。官方《吸泵使用》原文：
 #   「set_gpio_state(state)：输入 0 表示开启吸泵，输入 1 表示关闭吸泵」
@@ -63,10 +63,11 @@ class P340Motion:
         self.axes = int(axes)
         self.limits_3 = tuple(limits_3) if limits_3 else ()
         self.limits_4 = tuple(limits_4) if limits_4 else ()
-        self.mode = MODE_REL
+        self.mode = MODE_ABS
         self.speed = DEFAULT_SPEED
         self.homed = False
-        self.joints = [0.0, 0.0, 0.0, 0.0]   # 软件模型，仅前 axes 位有效
+        self.joints = [0.0, 0.0, 0.0, 0.0]   # 软件模型（读串口失败时的回退），仅前 axes 位有效
+        self.live_angles = None                # 最近一次 M12 读回值（回零后实时刷新）
         self.sent = 0                         # 已成功下发的指令条数
         self.last_msg = "未回零"
 
@@ -94,6 +95,7 @@ class P340Motion:
     def mark_homed(self):
         self.homed = True
         self.joints = [0.0, 0.0, 0.0, 0.0]
+        self.live_angles = None
         self.sent = 0
         self.last_msg = "回零完成，角度已归零"
 
@@ -101,7 +103,26 @@ class P340Motion:
         """断开连接 / 重新上电 / 停止采集后必须回到未回零状态。"""
         self.homed = False
         self.joints = [0.0, 0.0, 0.0, 0.0]
+        self.live_angles = None
         self.last_msg = why
+
+    def update_live(self, angles):
+        """把 M12 实时读回的角度写入显示缓存；None 表示本次读取失败。"""
+        if angles is None:
+            self.live_angles = None
+            return None
+        vals = [float(v) for v in angles[:4]]
+        vals += [0.0] * (4 - len(vals))
+        self.live_angles = vals
+        # 读回值比软件模型更可信：同步修正模型基准，避免后续增量从旧值累加
+        self.joints = list(vals)
+        return vals
+
+    def live_snapshot(self, n=None):
+        """回零后优先返回串口读回值；无读回时返回软件模型。"""
+        n = self.axes if n is None else int(n)
+        src = self.live_angles if (self.homed and self.live_angles) else self.joints
+        return [float(v) for v in src[:n]]
 
     def set_mode(self, mode):
         if mode not in (MODE_REL, MODE_ABS):
@@ -423,10 +444,21 @@ def motion_selftest():
     writes = [w.strip() for w in robot._serial_port.writes]
     assert writes == ["M22", "M23", "M18", "M17"], "外设指令错误: {}".format(writes)
 
-    # 9) 模式切换
+    # 9) 默认绝对模式，可切相对
+    assert P340Motion().mode == MODE_ABS, "默认应为绝对 G90"
     for mode in (MODE_REL, MODE_ABS):
         m2.set_mode(mode)
         assert m2.mode == mode
+
+    # 10) 回零后 M12 读回值优先于软件模型，读回失败回退软件模型
+    m3 = P340Motion(axes=3, limits_3=((-150, 170), (-20, 90), (-5, 75)))
+    assert m3.live_snapshot() == [0.0, 0.0, 0.0]
+    m3.mark_homed()
+    m3.update_live([12.5, -3.25, 44.0])
+    assert m3.live_snapshot() == [12.5, -3.25, 44.0], "读回值未覆盖模型"
+    assert m3.joints[0] == 12.5, "读回值应同步修正软件模型基准"
+    m3.update_live(None)
+    assert m3.live_snapshot() == [12.5, -3.25, 44.0], "无读回时应回退软件模型"
     return True
 
 

@@ -26,6 +26,7 @@ import tkinter as tk
 from tkinter import ttk
 
 import robot_profiles as profiles
+import memory
 import p340_motion as motion_mod
 from p340_motion import MotionRejected
 
@@ -420,13 +421,21 @@ class _P340Source:
 
         self._n += 1
         self._drain()
-        # 关节角不读串口，直接取软件模型；坐标仅在回零后低频读取（带超时）
-        if self.motion.homed and self._n % 5 == 1:
-            coords = motion_mod.read_coords(self.robot, timeout=0.6)
-            if coords:
-                self._coords = coords
+        # 回零后实时读串口：角度 M12 每帧读，坐标 M114 每 2 帧读（带超时，不卡采集线程）
+        live_ok = False
+        if self.motion.homed:
+            angles = motion_mod.read_angles(self.robot, timeout=0.5)
+            if angles:
+                self.motion.update_live(angles)
+                live_ok = True
+            if self._n % 2 == 1:
+                coords = motion_mod.read_coords(self.robot, timeout=0.5)
+                if coords:
+                    self._coords = coords
         ms = (time.perf_counter() - t0) * 1000.0
-        return self.motion.snapshot(n), self._coords, ms, -1
+        # live_ok=False 时以 None 通知 UI 显示 "--"，不拿软件模型冒充真实读数
+        result = self.motion.live_snapshot(n) if live_ok else (None if self.motion.homed else self.motion.snapshot(n))
+        return result, self._coords, ms, -1
 
 
 
@@ -440,12 +449,12 @@ class P340Panel(tk.Frame):
         self.axis_var = tk.IntVar(value=self.profile.dof)   # 3 / 4 轴
         self._axis_n = self.profile.dof                    # 采集线程读取，避免跨线程访问 tk 变量
         self._preset = DEMO_PRESETS[0]                     # 采集线程读取当前演示预设
-        # 运动门禁：步进电机必须回零后才能下发，角度来自软件模型而非串口读回
+        # 运动门禁：步进电机必须回零后才能下发；回零后角度/坐标优先取串口 M12/M114 实时读回
         self.motion = motion_mod.P340Motion(
             axes=self.profile.dof, limits_3=self.profile.joint_limits,
             limits_4=self.profile.joint_limits_alt)
         self.source = None                # 采集线程内的数据源，用于入队指令
-        self.mode_var = tk.StringVar(value=motion_mod.MODE_REL)
+        self.mode_var = tk.StringVar(value=motion_mod.MODE_ABS)
         self.speed_var = tk.IntVar(value=motion_mod.DEFAULT_SPEED)
         # 外设与使能状态（真机由串口回报确认，演示模式仅本地切换）
         self.pump_on = False             # 吸泵：M22 开 / M23 关
@@ -454,6 +463,13 @@ class P340Panel(tk.Frame):
         # 操作记录与回放
         self.ops = []                    # 已执行记录，末尾为最新
         self.redo_ops = []               # 被撤销的记录，供重做
+        # 动作记忆（与 280 共用 memory.py，适配四轴与回零门禁）
+        self.mem_store = memory.MemoryStore()
+        self.mem_player = memory.MemoryPlayer(self._memory_execute_step)
+        self.pingpong_player = memory.PingPongPlayer(self._pingpong_step)
+        self._recording = False
+        self._rec_buf = []
+        self._mem_ui_q = queue.Queue()   # 回放线程 → 主线程 UI 更新
         self.op_list = None
         self.op_count_label = None
         self.redo_btn = None
@@ -480,6 +496,7 @@ class P340Panel(tk.Frame):
         self.baud = self.profile.baud
         self.interval = 0.2
         self.frames = 0
+        self.read_fail = 0               # 回零后 M12 连续读回失败次数
         self.history = []
         self.last_angles = [0.0] * self.profile.max_joints
         self.last_coords = None
@@ -528,8 +545,8 @@ class P340Panel(tk.Frame):
         self.pump_btn.pack(side="left", padx=2)
         tk.Label(ctl, text="运动", bg=CARD, fg=MUTED, font=FONT_SMALL).pack(
             side="left", padx=(12, 2))
-        for label, val in ((motion_mod.MODE_LABELS[motion_mod.MODE_REL], motion_mod.MODE_REL),
-                           (motion_mod.MODE_LABELS[motion_mod.MODE_ABS], motion_mod.MODE_ABS)):
+        for label, val in ((motion_mod.MODE_LABELS[motion_mod.MODE_ABS], motion_mod.MODE_ABS),
+                           (motion_mod.MODE_LABELS[motion_mod.MODE_REL], motion_mod.MODE_REL)):
             tk.Radiobutton(ctl, text=label, value=val, variable=self.mode_var,
                            indicatoron=False, bg="#EDF1F6", selectcolor="#DBEAFE",
                            fg=TEXT, font=FONT_SMALL, relief="flat", padx=6, pady=1,
@@ -636,7 +653,7 @@ class P340Panel(tk.Frame):
         f2 = tk.Frame(right, bg=CARD, highlightthickness=1, highlightbackground=GRID)
         f2.grid(row=1, column=0, sticky="ew")
         self.coord_card = f2
-        tk.Label(f2, text="末端坐标（真机，每 5 帧刷新）", bg=CARD, fg=TEXT,
+        tk.Label(f2, text="末端坐标（回零后串口 M114 实时刷新）", bg=CARD, fg=TEXT,
                  font=FONT_UI_B).pack(anchor="w", padx=12, pady=(8, 2))
         grid = tk.Frame(f2, bg=CARD)
         grid.pack(fill="x", padx=12, pady=(0, 10))
@@ -682,6 +699,39 @@ class P340Panel(tk.Frame):
                                   font=FONT_SMALL, bg="#EDF1F6", fg=TEXT,
                                   relief="flat", padx=8, pady=1)
         self.redo_btn.pack(side="left", padx=4)
+        # ---- 动作记忆（与操作记录同卡，紧凑两行）
+        msep = tk.Frame(self.op_card, bg=GRID, height=1)
+        msep.pack(fill="x", padx=12, pady=(0, 4))
+        mrow = tk.Frame(self.op_card, bg=CARD)
+        mrow.pack(fill="x", padx=12, pady=(0, 3))
+        tk.Label(mrow, text="记忆", bg=CARD, fg=MUTED, font=FONT_SMALL).pack(side="left")
+        self.mem_box = ttk.Combobox(mrow, state="readonly", font=FONT_SMALL, width=10,
+                                    values=self.mem_store.names())
+        self.mem_box.pack(side="left", padx=3)
+        self.mem_step_var = tk.StringVar(value="1.0")
+        self.mem_loop_var = tk.StringVar(value="1.0")
+        for v in ("每步", "循环"):
+            tk.Label(mrow, text=v, bg=CARD, fg=MUTED, font=FONT_TINY).pack(side="left", padx=(4, 1))
+        tk.Entry(mrow, textvariable=self.mem_step_var, width=3,
+                 font=FONT_TINY).pack(side="left")
+        tk.Entry(mrow, textvariable=self.mem_loop_var, width=3,
+                 font=FONT_TINY).pack(side="left", padx=(1, 0))
+        mbtn = tk.Frame(self.op_card, bg=CARD)
+        mbtn.pack(fill="x", padx=12, pady=(0, 8))
+        for text, cmd in (("存勾选", self._memory_save_selected),
+                          ("录制", self._memory_toggle_record),
+                          ("循环", self._memory_toggle_play),
+                          ("往复", self._toggle_pingpong),
+                          ("删", self._memory_delete)):
+            tk.Button(mbtn, text=text, command=cmd, font=FONT_TINY,
+                      bg="#EDF1F6", fg=TEXT, relief="flat", padx=4, pady=0).pack(
+                side="left", padx=2)
+        self.mem_record_btn = mbtn.winfo_children()[1]
+        self.mem_play_btn = mbtn.winfo_children()[2]
+        self.pingpong_btn = mbtn.winfo_children()[3]
+        self.mem_rows = (msep, mrow, mbtn)       # 矮窗口折叠记忆行，坐标卡保持常驻
+        self._mem_rows_shown = True
+        self._refresh_mem_box()
         self.bind("<Configure>", self._on_resize)
         self._paint_toggles()
         self._refresh_ops()
@@ -698,7 +748,7 @@ class P340Panel(tk.Frame):
         head_h = self.head.winfo_reqheight() if self.head is not None else 100
         body_h = max(280, avail - head_h - 20)      # body 上下 pady 10 + 10
         self.pose.configure(height=max(160, body_h - POSE_CHROME))
-        h_trend = 100 if body_h < 480 else (125 if body_h < 600 else 160)
+        h_trend = 70 if body_h < 400 else (100 if body_h < 480 else (125 if body_h < 600 else 160))
         self.trend.configure(height=h_trend)
         want_hint = body_h >= 470
         if want_hint != self._hint_shown:
@@ -712,14 +762,16 @@ class P340Panel(tk.Frame):
             for row in self.row_frames:
                 row.pack_configure(pady=3 if dense else 5)
             self._dense = dense
-        # 矮窗口下让位给操作记录：末端坐标是参考信息，未回零时也读不到
-        show_coord = body_h >= 430
-        if show_coord != self._coord_shown:
-            if show_coord:
-                self.coord_card.grid()
-            else:
-                self.coord_card.grid_remove()
-            self._coord_shown = show_coord
+        # 极矮窗口折叠记忆行（否则操作记录卡被压到不足 100px）；坐标卡仍常驻
+        show_mem = body_h >= 430
+        if show_mem != self._mem_rows_shown:
+            for row in self.mem_rows:
+                if show_mem:
+                    row.pack(fill="x", padx=12, pady=(0, 4 if row is self.mem_rows[0] else 3))
+                else:
+                    row.pack_forget()
+            self._mem_rows_shown = show_mem
+        # 坐标卡常驻：回零后 M114 实时刷新，矮窗口也不隐藏（用户要求）
 
     def _on_resize(self, _evt=None):
         """尺寸变化后防抖重绘，保证 0 线始终落在画布中线。"""
@@ -891,11 +943,16 @@ class P340Panel(tk.Frame):
         kind = rec["kind"]
         if kind == "joint":
             axis = rec["axis"]
-            delta = -rec["delta"] if reverse else rec["delta"]
-            try:
-                tgt, d = self.motion.plan(axis, self.motion.joints[axis] + delta)
-            except MotionRejected as exc:
-                return False, str(exc)
+            # 绝对模式按记录的目标/前值下发；相对模式才用增量
+            if self.motion.mode == motion_mod.MODE_ABS:
+                tgt = (rec["target"] - rec["delta"]) if reverse else rec["target"]
+                d = tgt - self.motion.joints[axis]
+            else:
+                delta = -rec["delta"] if reverse else rec["delta"]
+                try:
+                    tgt, d = self.motion.plan(axis, self.motion.joints[axis] + delta)
+                except MotionRejected as exc:
+                    return False, str(exc)
             self._submit("send", (axis, tgt, d))
             return True, "J{} {} {:+.2f}°（目标 {:+.2f}°）".format(
                 axis + 1, "撤销" if reverse else "重做", d, tgt)
@@ -912,6 +969,144 @@ class P340Panel(tk.Frame):
             self._submit("lock", want)
             return True, "阻尼锁定{}".format("开" if want else "关")
         return False, "未知记录类型 {}".format(kind)
+
+    # ---- 动作记忆（复用 memory.py，适配四轴 / 回零门禁）
+    def _refresh_mem_box(self):
+        if getattr(self, "mem_box", None) is None:
+            return
+        names = self.mem_store.names()
+        self.mem_box["values"] = names
+        if names and self.mem_box.get() not in names:
+            self.mem_box.set(names[0])
+
+    def _memory_ask_name(self, title):
+        import tkinter.simpledialog as sd
+        return (sd.askstring(title, "记忆名称：", parent=self) or "").strip() or None
+
+    def _memory_save_selected(self):
+        sel = self.op_list.curselection() if self.op_list is not None else ()
+        if not sel:
+            self.on_status("P340：先在「操作记录」勾选步骤（Ctrl/Shift 多选）再存记忆")
+            return
+        steps = []
+        for i in sorted(sel):
+            rec = self.ops[i]
+            if rec["kind"] != "joint":
+                continue                     # 吸泵/锁定记录字段与 memory.py 不兼容，跳过
+            steps.append(memory.MemoryStep("angle", rec["target"] - rec["delta"],
+                                           rec["target"], joint_id=rec["axis"] + 1))
+        if not steps:
+            self.on_status("P340：勾选的步骤里没有关节动作，未保存")
+            return
+        name = self._memory_ask_name("保存记忆")
+        if not name:
+            return
+        n = self.mem_store.upsert(name, steps)
+        self._refresh_mem_box()
+        self.mem_box.set(name)
+        self.on_status("P340 已保存记忆「{}」：{} 步".format(name, n))
+
+    def _memory_toggle_record(self):
+        if self._recording:
+            if not self._rec_buf:
+                self._recording = False
+                self.mem_record_btn.config(text="录制", bg="#EDF1F6", fg=TEXT)
+                self.on_status("P340：本次未录制到步骤")
+                return
+            name = self._memory_ask_name("保存录制")
+            if not name:
+                return
+            n = self.mem_store.upsert(name, self._rec_buf)
+            self._recording = False
+            self._rec_buf = []
+            self.mem_record_btn.config(text="录制", bg="#EDF1F6", fg=TEXT)
+            self._refresh_mem_box()
+            self.mem_box.set(name)
+            self.on_status("P340 已保存记忆「{}」：{} 步（录制）".format(name, n))
+        else:
+            self._recording = True
+            self._rec_buf = []
+            self.mem_record_btn.config(text="停录", bg="#DC2626", fg="white")
+            self.on_status("P340 录制中：拖动角度条后点「停录」")
+
+    def _memory_toggle_play(self):
+        if self.mem_player.running:
+            self.mem_player.stop()
+            self.mem_play_btn.config(text="循环", bg="#EDF1F6", fg=TEXT)
+            self.on_status("P340 已停止循环记忆")
+            return
+        mem = self.mem_store.get(self.mem_box.get() if self.mem_box else "")
+        if mem is None or not mem.steps:
+            self.on_status("P340：请先选择或保存一个非空记忆")
+            return
+        try:
+            self.mem_player.step_interval = max(0.0, float(self.mem_step_var.get()))
+            self.mem_player.loop_interval = max(0.0, float(self.mem_loop_var.get()))
+        except ValueError:
+            self.on_status("P340：每步/循环间隔必须是数字")
+            return
+        self.mem_player.start(mem)
+        self.mem_play_btn.config(text="停循", bg="#DC2626", fg="white")
+        self.on_status("P340 循环执行「{}」（{} 步）".format(mem.name, len(mem.steps)))
+
+    def _memory_delete(self):
+        name = self.mem_box.get() if self.mem_box else ""
+        if not name:
+            self.on_status("P340：没有可删除的记忆")
+            return
+        if self.mem_store.delete(name):
+            self._refresh_mem_box()
+            self.on_status("P340 已删除记忆「{}」".format(name))
+        else:
+            self.on_status("P340：删除失败，记忆不存在")
+
+    def _memory_execute_step(self, step, index):
+        """回放线程：只投递 UI 更新请求 + 入队指令，不碰 tkinter 控件。"""
+        jid = step.joint_id
+        if jid is None or not (0 <= jid - 1 < self.profile.max_joints):
+            return
+        self._mem_ui_q.put(("angle", jid - 1, float(step.after)))
+        if self.running and self.source is not None:
+            idx = jid - 1
+            lo, hi = self._limit_at(idx)
+            tgt = max(lo, min(hi, float(step.after)))
+            self.source.submit("send", (idx, tgt, tgt - self.motion.joints[idx]))
+
+    def _pingpong_step(self, step, index, forward):
+        target = float(step.after if forward else step.before)
+        self._mem_ui_q.put(("angle", int(step.joint_id) - 1, target))
+        if self.running and self.source is not None:
+            idx = int(step.joint_id) - 1
+            lo, hi = self._limit_at(idx)
+            target = max(lo, min(hi, target))
+            self.source.submit("send", (idx, target, target - self.motion.joints[idx]))
+
+    def _memory_step_ui(self, idx, target):
+        """主线程：记忆回放时角度条/数值/姿态实时跟随。"""
+        if idx < 0 or idx >= self.profile.max_joints:
+            return
+        self.last_angles[idx] = target
+        self._paint_row(idx, target)
+        self._draw_pose(self.last_angles)
+        if self._recording:
+            before = self.last_angles[idx]
+            self._rec_buf.append(memory.MemoryStep("angle", before, target, joint_id=idx + 1))
+
+    def _toggle_pingpong(self):
+        if self.pingpong_player.running:
+            self.pingpong_player.stop()
+            self.pingpong_btn.config(text="往复", bg="#EDF1F6", fg=TEXT)
+            self.on_status("P340 已停止往复")
+            return
+        mem = self.mem_store.get(self.mem_box.get() if self.mem_box else "")
+        if mem is None or not mem.steps:
+            self.on_status("P340：请先选择或保存一个非空记忆")
+            return
+        self.pingpong_player.step_interval = max(0.0, float(self.mem_step_var.get()))
+        self.pingpong_player.loop_interval = max(0.0, float(self.mem_loop_var.get()))
+        self.pingpong_player.start(mem.steps)
+        self.pingpong_btn.config(text="停往", bg="#DC2626", fg="white")
+        self.on_status("P340 往复执行「{}」".format(mem.name))
 
     def _rollback(self):
         if not self.ops:
@@ -1016,12 +1211,31 @@ class P340Panel(tk.Frame):
         self._paint_row(idx, self._bar_edit[idx])
         self.last_angles[idx] = self._bar_edit[idx]
         self._draw_pose(self.last_angles)
+        # 实时下发（节流 90ms，避免串口队列积压）：绝对模式发目标角，相对模式发增量
+        if not self.demo and self._connected():
+            now = time.monotonic()
+            if now - getattr(self, "_last_live_send", 0.0) >= 0.09:
+                self._last_live_send = now
+                try:
+                    tgt, delta = self.motion.plan(idx, self._bar_edit[idx])
+                except MotionRejected:
+                    return
+                self._submit("send", (idx, tgt, delta))
+                self._live_drag_target = (idx, tgt, delta)
 
     def _bar_release(self, evt, idx):
         if self._bar_dragging != idx:
             return
         self._bar_dragging = -1
         target = self._x_to_angle(idx, evt.x)
+        if self._recording:
+            before = self.motion.live_snapshot()[idx]
+            self._rec_buf.append(memory.MemoryStep("angle", before, target, joint_id=idx + 1))
+        # 拖动中已下发的最后一条不重复发，避免松手时指令翻倍
+        live = getattr(self, "_live_drag_target", None)
+        self._live_drag_target = None
+        if live and live[0] == idx and abs(live[1] - target) < 0.6:
+            return
         self._bar_edit[idx] = target
 
         if self.demo:
@@ -1085,6 +1299,7 @@ class P340Panel(tk.Frame):
         self.interval = max(0.05, interval_ms / 1000.0)
         self.history = []
         self.frames = 0
+        self.read_fail = 0               # 回零后 M12 连续读回失败次数
         self._bar_dragging = -1
         self.source = None
         # 每次建立连接都回到未回零状态：步进电机掉电后位置未知，必须重新 G28；
@@ -1131,6 +1346,15 @@ class P340Panel(tk.Frame):
         self.running = False
         self._bar_dragging = -1
         self._homing = False
+        if getattr(self, "mem_player", None) is not None:
+            self.mem_player.stop()
+            self.mem_play_btn.config(text="循环", bg="#EDF1F6", fg=TEXT)
+        if getattr(self, "pingpong_player", None) is not None:
+            self.pingpong_player.stop()
+            self.pingpong_btn.config(text="往复", bg="#EDF1F6", fg=TEXT)
+        self._recording = False
+        self._rec_buf = []
+        self.mem_record_btn.config(text="录制", bg="#EDF1F6", fg=TEXT)
         self.motion.reset("采集已停止")
         self._refresh_home_badge()
         self.on_status("P340 已停止采集")
@@ -1168,6 +1392,9 @@ class P340Panel(tk.Frame):
                     self.running = False
                     self.motion.reset("连接已断开")
                     self._refresh_home_badge()
+            while True:
+                idx, target = self._mem_ui_q.get_nowait()
+                self._memory_step_ui(idx, target)
         except queue.Empty:
             pass
         except tk.TclError:
@@ -1176,7 +1403,19 @@ class P340Panel(tk.Frame):
 
     def _update(self, angles, coords, elapsed_ms, active=-1):
         self.frames += 1
+        if angles is not None:
+            self.read_fail = 0
         self.active_joint = active
+        if angles is None and self.motion.homed and not self.demo:
+            # 回零后 M12 读回失败：数值/条形/姿态全部置空，不拿软件模型冒充真实读数
+            self.read_fail += 1
+            for i in range(self.profile.max_joints):
+                if i == self._bar_dragging:
+                    continue
+                self.value_labels[i].configure(text="--.--")
+                lo, hi = self._limit_at(i)
+                self._draw_bar(self.bar_canvases[i], None, lo, hi, JOINT_COLORS[i])
+            return
         if angles is None:
             self.on_status("P340 警告: 机械臂无响应（检查 12V 供电 / 串口 / 115200 波特率）")
             return
@@ -1200,12 +1439,14 @@ class P340Panel(tk.Frame):
             self._draw_bar(self.bar_canvases[i], v, lo, hi, JOINT_COLORS[i])
         self._draw_pose(self.last_angles)
         self._draw_trend()
-        if coords:
-            for i, lab in enumerate(self.coord_labels):
+        for i, lab in enumerate(self.coord_labels):
+            if coords:
                 try:
                     lab.configure(text="{:.1f}".format(float(coords[i])))
+                    continue
                 except (IndexError, TypeError, ValueError):
-                    lab.configure(text="--")
+                    pass
+            lab.configure(text="--")
         limits = self._limits()
         over = profiles.over_limit(self.profile, vals, limits)
         warn = " | 超限位 J{}".format(",".join(str(j) for j in over)) if over else ""
@@ -1215,8 +1456,9 @@ class P340Panel(tk.Frame):
         elif not self.motion.homed:
             tail = "未回零 · 角度不可用（点「回零 G28」）"
         else:
-            tail = "{} 模式 · 角度=软件模型".format(
-                motion_mod.MODE_LABELS[self.motion.mode])
+            src = "串口 M12" if self.read_fail == 0 else "软件模型(读回失败 {})".format(self.read_fail)
+            tail = "{} 模式 · 角度={}".format(
+                motion_mod.MODE_LABELS[self.motion.mode], src)
         self.on_status("P340 | {} | {} | 吸泵{}·{} | 帧 {} | 读取 {:.1f} ms{}{}".format(
             mode, tail, "开" if self.pump_on else "关",
             "锁定" if self.lock_on else "松轴",
@@ -1684,6 +1926,32 @@ def panel_selftest():
         panel._rollback()
         assert panel.motion.joints[0] == 0.0, "关节撤销未反向回零位: {}".format(
             panel.motion.joints)
+
+        # 10) 默认绝对模式 + 串口读回优先于软件模型
+        assert panel.motion.mode == motion_mod.MODE_ABS, "默认应为绝对 G90"
+        assert str(panel.mode_var.get()) == motion_mod.MODE_ABS
+        panel.motion.mark_homed()
+        panel.motion.joints = [5.0, 6.0, 7.0, 0.0]
+        panel.motion.update_live([11.0, 12.0, 13.0, 14.0])
+        assert panel.motion.live_snapshot() == [11.0, 12.0, 13.0, 14.0][:panel.motion.axes], \
+            "M12 读回未覆盖模型: {}".format(panel.motion.live_snapshot())
+
+        # 11) 动作记忆：保存/选择栏/UI 回放/四轴限位裁剪
+        panel.motion.reset("测试")
+        panel.motion.mark_homed()
+        steps = [memory.MemoryStep("angle", 0.0, 20.0, joint_id=1),
+                 memory.MemoryStep("angle", 0.0, 30.0, joint_id=4)]
+        n = panel.mem_store.upsert("P340测试", steps)
+        assert n == 2
+        panel._refresh_mem_box()
+        assert "P340测试" in panel.mem_box["values"]
+        panel.mem_box.set("P340测试")
+        panel._memory_step_ui(0, 20.0)
+        panel._memory_step_ui(3, 30.0)
+        assert panel.last_angles[0] == 20.0 and panel.last_angles[3] == 30.0
+        panel.mem_store.delete("P340测试")
+        panel._refresh_mem_box()
+        assert "P340测试" not in panel.mem_box["values"]
     finally:
         root.destroy()
     return True

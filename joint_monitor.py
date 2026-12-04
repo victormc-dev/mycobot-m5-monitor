@@ -2326,7 +2326,7 @@ def selftest():
     # 新增：P340 步进电机操作逻辑（回零门禁 / 相对坐标 / 软件模型角度）
     import p340_motion
     assert p340_motion.motion_selftest(), "P340 运动层自检失败"
-    print("P340_MOTION_OK guard=home_first mode=G91 angles=model_only max_step={}deg".format(
+    print("P340_MOTION_OK guard=home_first mode=G90(default) angles=serial_live max_step={}deg".format(
         int(p340_motion.MAX_STEP_DEG)))
     print("P340_OK driver={} dof={} axes={} limits_ok=True".format(
         p340.driver_class, p340.dof, p340.dof_options))
