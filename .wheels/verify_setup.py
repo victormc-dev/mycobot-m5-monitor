@@ -10,7 +10,7 @@ from pathlib import Path
 
 WHEELS = Path(__file__).resolve().parent
 RELEASE = WHEELS / "release"
-SETUP = RELEASE / "MyCobotMonitorSetup-v1.4.0.exe"
+SETUP = RELEASE / "MyCobotMonitorSetup-v2.0.0.exe"
 INSTALL = Path(os.environ.get("LOCALAPPDATA", "")) / "MyCobotMonitor"
 KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MyCobotMonitor"
 START = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "MyCobot Monitor" / "MyCobot Monitor.lnk"
@@ -50,7 +50,7 @@ def main():
     assert reg_exists(), "卸载注册表项缺失"
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, KEY) as k:
         version, _ = winreg.QueryValueEx(k, "DisplayVersion")
-        assert version == "1.4.0", "版本号错误: {}".format(version)
+        assert version == "2.0.0", "版本号错误: {}".format(version)
     assert START.is_file(), "开始菜单快捷方式缺失"
     assert DESKTOP.is_file(), "桌面快捷方式缺失"
 
@@ -75,7 +75,7 @@ def main():
     assert not START.exists() and not DESKTOP.exists(), "快捷方式未删除"
     assert not exe.exists(), "EXE 未删除"
 
-    print("VERIFY_OK version=1.4.0")
+    print("VERIFY_OK version=2.0.0")
 
 
 if __name__ == "__main__":

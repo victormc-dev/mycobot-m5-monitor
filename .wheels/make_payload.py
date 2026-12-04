@@ -46,7 +46,7 @@ def build() -> Path:
     with zipfile.ZipFile(OUT, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for p in files:
             z.write(p, p.relative_to(SRC).as_posix())
-        z.writestr("PAYLOAD_VERSION.txt", "1.4.0\n")
+        z.writestr("PAYLOAD_VERSION.txt", "2.0.0\n")
 
     with zipfile.ZipFile(OUT) as z:
         names = set(z.namelist())

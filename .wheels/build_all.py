@@ -1,5 +1,5 @@
 # coding=utf-8
-"""一键构建 v1.4.0：主程序 onedir → payload.zip → 单文件 Setup + Portable zip。"""
+"""一键构建 v2.0.0：主程序 onedir → payload.zip → 单文件 Setup + Portable zip。"""
 from __future__ import annotations
 
 import hashlib
@@ -14,7 +14,7 @@ ROOT = WHEELS.parent
 PY = Path(sys.executable)
 DIST = WHEELS / "dist"
 RELEASE = WHEELS / "release"
-VERSION = "1.4.0"
+VERSION = "2.0.0"
 SEP = os.pathsep
 
 
