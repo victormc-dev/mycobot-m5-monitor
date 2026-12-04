@@ -5,7 +5,6 @@
 # 双击本文件即可在「终端」中启动界面；也可在命令行传参：
 #   ./start_monitor.command                        双击等同，默认 280 M5
 #   ./start_monitor.command --model p340           直接进 P340 四轴面板
-#   ./start_monitor.command --model 320 --demo     演示模式（无需硬件）
 #   ./start_monitor.command --check --model p340   只跑环境自检，不开界面
 #   ./start_monitor.command --setup                一次性建 .venv（清华镜像）
 #   ./start_monitor.command --dry-run              只打印将执行的命令
@@ -55,7 +54,6 @@ myCobot / ultraArm 关节监控 · macOS 启动器
 
 选项：
   --model 280|320|p340   指定型号（默认 280；界面内也可切换）
-  --demo                 演示模式，无需硬件（透传给主程序）
   --check                只运行 check_env.py 环境自检
   --setup                一次性创建 .venv 并用清华镜像安装依赖
   --dry-run              只打印将执行的命令，不启动
@@ -63,7 +61,6 @@ myCobot / ultraArm 关节监控 · macOS 启动器
 
 示例：
   ./start_monitor.command
-  ./start_monitor.command --model p340 --demo
   ./start_monitor.command --check --model 320
   ./start_monitor.command --setup
 

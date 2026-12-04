@@ -50,45 +50,6 @@ L1, L2 = 110.0, 95.0        # 平面姿态示意连杆长度（可视化，非�
 BASE_H = 26.0
 POSE_CHROME = 210           # 中间卡除画布外的固定高度（标题+模式行+脚注+边距）
 
-# 与主界面「动作」下拉一致，四个预设全部提供 P340 四轴版
-DEMO_PRESETS = ("自由摆动", "逐关节演示", "抓取循环", "归零静止")
-
-
-def demo_angles(t, preset=DEMO_PRESETS[0], n=3):
-    """四种演示预设的 P340 版本，3 / 4 轴通用，角度均落在官方限位内。
-
-    返回 (angles, active_joint)；active_joint 供「逐关节演示」高亮。
-    """
-    n = max(3, min(4, int(n)))
-    if preset == "归零静止":
-        return [0.0] * n, -1
-    if preset == "逐关节演示":
-        slot = int(t / 2.5)
-        idx = slot % n
-        phase = (t - slot * 2.5) / 2.5
-        base = [0.0, 35.0, 35.0, 0.0][:n]
-        amp = [80.0, 40.0, 30.0, 90.0][:n]
-        base[idx] += amp[idx] * math.sin(2.0 * math.pi * phase)
-        return [round(x, 2) for x in base], idx
-    if preset == "抓取循环":
-        w = 2.0 * math.pi * (t % 8.0) / 8.0
-        vals = [
-            60.0 * math.sin(w),
-            35.0 + 30.0 * math.cos(w),
-            35.0 + 25.0 * math.sin(w + 0.6),
-            70.0 * math.sin(2.0 * w),
-        ]
-        return [round(x, 2) for x in vals[:n]], -1
-    # 自由摆动（默认）
-    vals = [
-        80.0 * math.sin(0.40 * t),
-        35.0 + 40.0 * math.sin(0.55 * t + 0.7),
-        35.0 + 30.0 * math.sin(0.70 * t + 1.4),
-        90.0 * math.sin(0.60 * t + 2.1),
-    ]
-    return [round(x, 2) for x in vals[:n]], -1
-
-
 # ---- P340 3D 姿态数学（独立实现，不改动六轴主程序） ----
 POSE_GRID = 120.0        # 地面网格半径（可视化单位）
 L3 = 26.0                # 腕 / 工具段长度
@@ -242,22 +203,19 @@ def pose3d_selftest():
 
 
 class _P340Source:
-    """P340 真机 / 演示数据源。
+    """P340 真机数据源。
 
-    真机侧遵守步进电机的三条硬约束（见 p340_motion 模块说明）：
-      * 回零前不读关节角——读出来也不可信，角度改由 P340Motion 软件模型提供；
+    遵守步进电机的三条硬约束（见 p340_motion 模块说明）：
+      * 回零前不读关节角——读出来也不可信，角度显示为 --；
       * 所有运动指令走命令队列，在本采集线程里串行执行，避免多线程抢串口；
       * 回零用自带超时的 g28()，不用驱动里会死等的 go_zero()。
     """
 
-    def __init__(self, profile, port, baud, demo, axis_mode_getter,
-                 preset_getter=None, motion=None):
+    def __init__(self, profile, port, baud, axis_mode_getter, motion=None):
         self.profile = profile
         self.port = port
         self.baud = baud
-        self.demo = demo
         self.axis_mode_getter = axis_mode_getter
-        self.preset_getter = preset_getter or (lambda: DEMO_PRESETS[0])
         self.motion = motion or motion_mod.P340Motion(
             axes=profile.dof, limits_3=profile.joint_limits,
             limits_4=profile.joint_limits_alt)
@@ -270,8 +228,6 @@ class _P340Source:
 
     # ---- 生命周期
     def open(self):
-        if self.demo:
-            return
         if not self.port:
             raise ValueError("未选择串口，请先点击「刷新」扫描端口")
         self.robot = profiles.create_robot(self.profile, self.port, self.baud)
@@ -306,9 +262,6 @@ class _P340Source:
                     kind, type(exc).__name__, exc))
 
     def _exec(self, kind, payload):
-        if self.demo:
-            self._exec_demo(kind, payload)
-            return
         if self.robot is None:
             self.report("串口未连接，指令已丢弃")
             return
@@ -338,25 +291,6 @@ class _P340Source:
                 self.motion.reset("已松轴：位置未知，需重新回零")
             self.report("阻尼锁定：{}".format(
                 "已锁定（M18 保持力矩）" if payload else "已松轴（M17 可手推，位置失效）"))
-
-    def _exec_demo(self, kind, payload):
-        """演示模式下这些指令只做本地状态迁移，不涉及硬件。"""
-        if kind == "home":
-            self.motion.mark_homed()
-            self.report("演示模式：已模拟回零，角度归零")
-        elif kind == "release":
-            self.motion.reset("演示模式：已模拟松轴")
-            self.report("演示模式：已模拟松轴（需重新回零）")
-        elif kind == "pump":
-            self.report("演示模式：吸泵{}".format("开启" if payload else "关闭"))
-        elif kind == "lock":
-            if not payload:
-                self.motion.reset("演示模式：已模拟松轴")
-            self.report("演示模式：阻尼锁定{}".format("开" if payload else "关（松轴）"))
-        elif kind == "send":
-            axis, target, _delta = payload
-            self.motion.commit(axis, target)
-            self.report("演示模式：J{} 模型更新到 {:+.2f}°".format(axis + 1, target))
 
     def _do_home(self):
         self.report("回零中（G28），约 10-20 秒，请勿触碰机械臂…")
@@ -414,11 +348,6 @@ class _P340Source:
     def read(self):
         t0 = time.perf_counter()
         n = self.axis_mode_getter()
-        if self.demo:
-            angles, active = demo_angles(time.monotonic(), self.preset_getter(), n)
-            ms = (time.perf_counter() - t0) * 1000.0
-            return angles, None, ms, active
-
         self._n += 1
         self._drain()
         # 回零后实时读串口：角度 M12 每帧读，坐标 M114 每 2 帧读（带超时，不卡采集线程）
@@ -442,13 +371,14 @@ class _P340Source:
 class P340Panel(tk.Frame):
     """四轴监控面板。对外接口：start / stop / close / set_axis_mode。"""
 
-    def __init__(self, parent, on_status=None):
+    def __init__(self, parent, on_status=None, on_model_change=None):
         super().__init__(parent, bg=BG)
         self.profile = profiles.get_profile("p340")
         self.on_status = on_status or (lambda _text: None)
+        self.on_model_change = on_model_change or (lambda _key: None)
+        self.model_var = tk.StringVar(value="p340")
         self.axis_var = tk.IntVar(value=self.profile.dof)   # 3 / 4 轴
         self._axis_n = self.profile.dof                    # 采集线程读取，避免跨线程访问 tk 变量
-        self._preset = DEMO_PRESETS[0]                     # 采集线程读取当前演示预设
         # 运动门禁：步进电机必须回零后才能下发；回零后角度/坐标优先取串口 M12/M114 实时读回
         self.motion = motion_mod.P340Motion(
             axes=self.profile.dof, limits_3=self.profile.joint_limits,
@@ -456,7 +386,7 @@ class P340Panel(tk.Frame):
         self.source = None                # 采集线程内的数据源，用于入队指令
         self.mode_var = tk.StringVar(value=motion_mod.MODE_ABS)
         self.speed_var = tk.IntVar(value=motion_mod.DEFAULT_SPEED)
-        # 外设与使能状态（真机由串口回报确认，演示模式仅本地切换）
+        # 外设与使能状态（真机由串口回报确认）
         self.pump_on = False             # 吸泵：M22 开 / M23 关
         self.lock_on = True              # 阻尼锁定：M18 锁轴 / M17 松轴
         self._homing = False             # G28 回零进行中；失败/异常后必须能复位
@@ -491,7 +421,6 @@ class P340Panel(tk.Frame):
         self.thread = None
         self.stop_evt = threading.Event()
         self.running = False
-        self.demo = True
         self.port = ""
         self.baud = self.profile.baud
         self.interval = 0.2
@@ -568,10 +497,24 @@ class P340Panel(tk.Frame):
         # 左：关节角度 / 限位条
         left = tk.Frame(body, bg=CARD, highlightthickness=1, highlightbackground=GRID)
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        # 型号选择卡：与 280 左列一致，切换时交回主程序处理（连接中会被拦下并提示）
+        mcard = tk.Frame(left, bg="#F8FAFC", highlightthickness=1, highlightbackground=GRID)
+        mcard.pack(fill="x", padx=10, pady=(3, 1))
+        tk.Label(mcard, text="型号", bg="#F8FAFC", fg=MUTED,
+                 font=FONT_SMALL).pack(side="left", padx=(6, 3), pady=2)
+        short = {"280": "280 M5", "320": "320 M5", "p340": "P340"}
+        for key in profiles.model_keys():
+            tk.Radiobutton(mcard, text=short.get(key, key), value=key,
+                           variable=self.model_var, indicatoron=False,
+                           command=self._on_model_change, bg="#EDF1F6",
+                           selectcolor="#DBEAFE", fg=TEXT, font=FONT_TINY,
+                           relief="flat", padx=4, pady=1).pack(side="left", padx=1, pady=1)
         tk.Label(left, text="关节角度（0 居中，左右按各自限位）", bg=CARD, fg=TEXT,
-                 font=FONT_UI_B).pack(anchor="w", padx=12, pady=(12, 2))
-        tk.Label(left, text="3 轴为常规配置；第 4 轴选配", bg=CARD, fg=MUTED,
-                 font=FONT_SMALL).pack(anchor="w", padx=12, pady=(0, 6))
+                 font=FONT_UI_B).pack(anchor="w", padx=12, pady=(8, 2))
+        self.axis_hint = tk.Label(left, text="3 轴为常规配置；第 4 轴选配", bg=CARD, fg=MUTED,
+                                  font=FONT_SMALL)
+        self.axis_hint.pack(anchor="w", padx=12, pady=(0, 4))
+        self._axis_hint_shown = True
         self.value_labels = []
         self.name_labels = []
         self.bar_canvases = []
@@ -757,12 +700,19 @@ class P340Panel(tk.Frame):
             else:
                 self.op_hint.pack_forget()
             self._hint_shown = want_hint
-        dense = body_h < 540
+        dense = body_h < 620
         if dense != self._dense:
             for row in self.row_frames:
                 row.pack_configure(pady=3 if dense else 5)
             self._dense = dense
-        # 极矮窗口折叠记忆行（否则操作记录卡被压到不足 100px）；坐标卡仍常驻
+        # 极矮窗口折叠副标题与记忆行；坐标卡仍常驻
+        show_hint = body_h >= 460
+        if show_hint != getattr(self, "_axis_hint_shown", True):
+            if show_hint:
+                self.axis_hint.pack(anchor="w", padx=12, pady=(0, 4))
+            else:
+                self.axis_hint.pack_forget()
+            self._axis_hint_shown = show_hint
         show_mem = body_h >= 430
         if show_mem != self._mem_rows_shown:
             for row in self.mem_rows:
@@ -796,48 +746,18 @@ class P340Panel(tk.Frame):
         alt = self.profile.joint_limits_alt
         return alt[i] if alt and i < len(alt) else (-180.0, 180.0)
 
-    def set_preset(self, preset):
-        """主界面「动作」下拉切换时同步生效，采集过程中也可实时切换。"""
-        if preset not in DEMO_PRESETS:
-            return
-        self._preset = preset
-        self.on_status("P340 演示动作切换为：" + preset)
-
     # ---------------------------------------------------------------- 指令下发
     def _submit(self, kind, payload=None):
         """把指令塞进采集线程的队列；串口只由那一个线程操作。"""
-        if self.demo:
-            # 演示模式无需串口，直接在本线程模拟状态迁移
-            if kind == "home":
-                self.motion.mark_homed()
-                self.on_status("演示模式：已模拟回零，角度归零")
-            elif kind == "release":
-                self.motion.reset("演示模式：已模拟松轴")
-                self.on_status("演示模式：已模拟松轴（需重新回零）")
-            elif kind == "lock":
-                if not payload:
-                    self.motion.reset("演示模式：已模拟松轴")
-                self.on_status("演示模式：阻尼锁定{}".format(
-                    "开" if payload else "关（松轴，需重新回零）"))
-            elif kind == "pump":
-                self.on_status("演示模式：吸泵{}".format("开启" if payload else "关闭"))
-            elif kind == "send":
-                axis, target, _delta = payload
-                self.motion.commit(axis, target)
-            self._refresh_home_badge()
-            return
         if not self.running or self.source is None:
-            self.on_status("P340 未连接：请先在主工具栏点「开始采集」建立串口")
+            self.on_status("P340 未连接：请先在主工具栏点「连接机械臂」建立串口")
             return
         self.source.submit(kind, payload)
 
     def _request_home(self):
         """回零入口。步进电机每次上电都必须先 G28，运动指令才被放行。"""
-        if self.demo:
-            self._submit("home")
-            return
         if not (self.running and self.source is not None):
-            self.on_status("P340 未连接：请先在主工具栏点「开始采集」建立串口")
+            self.on_status("P340 未连接：请先在主工具栏点「连接机械臂」建立串口")
             return
         self._homing = True
         self.home_btn.config(state="disabled", text="回零中…")
@@ -848,8 +768,8 @@ class P340Panel(tk.Frame):
     def _on_mode_change(self):
         mode = self.mode_var.get()
         self.motion.set_mode(mode)
-        if self.demo or not self.running:
-            self.on_status("运动模式：{}".format(motion_mod.MODE_LABELS[mode]))
+        if not self.running:
+            self.on_status("运动模式：{}（未连接，仅本地设置）".format(motion_mod.MODE_LABELS[mode]))
             return
         self._submit("mode", mode)
 
@@ -863,7 +783,7 @@ class P340Panel(tk.Frame):
 
     # ---------------------------------------------------------------- 吸泵 / 阻尼锁定
     def _connected(self):
-        return self.demo or (self.running and self.source is not None)
+        return self.running and self.source is not None
 
     def _paint_toggles(self):
         """两个开关的配色即状态：锁定=深青底，松轴=琥珀底；吸泵开=蓝底。"""
@@ -887,7 +807,7 @@ class P340Panel(tk.Frame):
         「未回零」状态锁死后续运动指令。
         """
         if not self._connected():
-            self.on_status("P340 未连接：请先「开始采集」再切换阻尼锁定")
+            self.on_status("P340 未连接：请先「连接机械臂」再切换阻尼锁定")
             return
         self.lock_on = not self.lock_on
         self._paint_toggles()
@@ -903,7 +823,7 @@ class P340Panel(tk.Frame):
     def _toggle_pump(self):
         """吸泵开关：官方 set_gpio_state(0)=开 → M22，set_gpio_state(1)=关 → M23。"""
         if not self._connected():
-            self.on_status("P340 未连接：请先「开始采集」再操作吸泵")
+            self.on_status("P340 未连接：请先「连接机械臂」再操作吸泵")
             return
         self.pump_on = not self.pump_on
         self._paint_toggles()
@@ -1146,10 +1066,6 @@ class P340Panel(tk.Frame):
 
     def _refresh_home_badge(self):
         """回零状态徽标：未回零 / 回零中 / 已回零。"""
-        if self.demo:
-            self.home_badge.config(text="● 演示·已模拟回零", bg="#EFF6FF", fg="#1D4ED8")
-            self.home_btn.config(state="normal", text="模拟回零")
-            return
         if self.motion.homed:
             self.home_badge.config(text="● 已回零", bg="#ECFDF5", fg="#047857")
             self.home_btn.config(state="normal", text="重新回零 G28")
@@ -1163,9 +1079,7 @@ class P340Panel(tk.Frame):
 
     # ---------------------------------------------------------------- 角度条拖动
     def _can_drag(self):
-        """演示模式随时可拖；真机必须先回零，否则角度不可信、指令也会被拦截。"""
-        if self.demo:
-            return True
+        """必须先回零，否则角度不可信、指令也会被拦截。"""
         return bool(self.running and self.motion.homed)
 
     def _x_to_angle(self, i, x):
@@ -1212,7 +1126,7 @@ class P340Panel(tk.Frame):
         self.last_angles[idx] = self._bar_edit[idx]
         self._draw_pose(self.last_angles)
         # 实时下发（节流 90ms，避免串口队列积压）：绝对模式发目标角，相对模式发增量
-        if not self.demo and self._connected():
+        if self._connected():
             now = time.monotonic()
             if now - getattr(self, "_last_live_send", 0.0) >= 0.09:
                 self._last_live_send = now
@@ -1238,13 +1152,6 @@ class P340Panel(tk.Frame):
             return
         self._bar_edit[idx] = target
 
-        if self.demo:
-            self.last_angles[idx] = target
-            self._paint_row(idx, target)
-            self._draw_pose(self.last_angles)
-            self.on_status("P340 演示：J{} 预览 {:+.2f}°（未下发）".format(idx + 1, target))
-            return
-
         try:
             tgt, delta = self.motion.plan(idx, target)
         except MotionRejected as exc:
@@ -1267,6 +1174,15 @@ class P340Panel(tk.Frame):
             "相对" if self.motion.mode == motion_mod.MODE_REL else "绝对",
             delta if self.motion.mode == motion_mod.MODE_REL else tgt, tgt))
 
+    def _on_model_change(self):
+        """型号切换由主程序统一处理；被拒绝时把选择框恢复回 P340。"""
+        key = self.model_var.get()
+        if key == "p340":
+            return
+        self.on_model_change(key)
+        if self.model_var.get() != "p340":
+            self.model_var.set("p340")
+
     def set_axis_mode(self):
         """3 轴 / 4 轴切换：官方标注自由度 3-4，第 4 轴为选配。"""
         self._axis_n = self.axis_var.get()
@@ -1287,15 +1203,12 @@ class P340Panel(tk.Frame):
         self._draw_all()
         self.on_status("P340 切换为 {} 轴模式".format(self.axis_var.get()))
 
-    def start(self, port="", baud=None, demo=True, interval_ms=200,
-              preset=DEMO_PRESETS[0]):
-        """由主程序「开始采集」按钮委托调用。"""
+    def start(self, port="", baud=None, interval_ms=200):
+        """由主程序「连接机械臂」按钮委托调用。"""
         if self.running:
             self.stop()
         self.port = port
         self.baud = self.profile.baud if baud is None else baud
-        self.demo = demo
-        self._preset = preset if preset in DEMO_PRESETS else DEMO_PRESETS[0]
         self.interval = max(0.05, interval_ms / 1000.0)
         self.history = []
         self.frames = 0
@@ -1308,23 +1221,17 @@ class P340Panel(tk.Frame):
         self.lock_on = True
         self._homing = False
         self._paint_toggles()
-        if demo:
-            self.motion.mark_homed()
-        else:
-            self.motion.reset("等待回零")
+        self.motion.reset("等待回零")
         self._refresh_home_badge()
         self.stop_evt = threading.Event()
         self.running = True
         self.thread = threading.Thread(target=self._reader, daemon=True)
         self.thread.start()
-        self.on_status("P340 {}· {} 采集中...{}".format(
-            "演示模式" if demo else "真机", self._preset,
-            "" if demo else "（请先回零 G28）"))
+        self.on_status("P340 已连接 {}，正在读取...（请先回零 G28）".format(self.port))
 
     def _reader(self):
-        src = _P340Source(self.profile, self.port, self.baud, self.demo,
-                          lambda: self._axis_n, lambda: self._preset,
-                          motion=self.motion)
+        src = _P340Source(self.profile, self.port, self.baud,
+                          lambda: self._axis_n, motion=self.motion)
         src.report = lambda text: self.q.put(("status", text))
         src.on_home_done = lambda ok: self.q.put(("home_done", ok))
         self.source = src
@@ -1357,7 +1264,7 @@ class P340Panel(tk.Frame):
         self.mem_record_btn.config(text="录制", bg="#EDF1F6", fg=TEXT)
         self.motion.reset("采集已停止")
         self._refresh_home_badge()
-        self.on_status("P340 已停止采集")
+        self.on_status("P340 已断开机械臂")
 
     def close(self):
         self.stop()
@@ -1406,7 +1313,7 @@ class P340Panel(tk.Frame):
         if angles is not None:
             self.read_fail = 0
         self.active_joint = active
-        if angles is None and self.motion.homed and not self.demo:
+        if angles is None and self.motion.homed:
             # 回零后 M12 读回失败：数值/条形/姿态全部置空，不拿软件模型冒充真实读数
             self.read_fail += 1
             for i in range(self.profile.max_joints):
@@ -1422,7 +1329,7 @@ class P340Panel(tk.Frame):
         n = self.axis_var.get()
         vals = list(angles[:n])
         # 真机未回零时关节角没有参考基准，全部显示 "--" 而不是假的 0.00
-        live = self.demo or self.motion.homed
+        live = self.motion.homed
         if live:
             self.history.append(vals)
             if len(self.history) > HISTORY:
@@ -1450,10 +1357,8 @@ class P340Panel(tk.Frame):
         limits = self._limits()
         over = profiles.over_limit(self.profile, vals, limits)
         warn = " | 超限位 J{}".format(",".join(str(j) for j in over)) if over else ""
-        mode = "演示" if self.demo else "真机 " + (self.port or "-")
-        if self.demo:
-            tail = self._preset
-        elif not self.motion.homed:
+        mode = "真机 " + (self.port or "-")
+        if not self.motion.homed:
             tail = "未回零 · 角度不可用（点「回零 G28」）"
         else:
             src = "串口 M12" if self.read_fail == 0 else "软件模型(读回失败 {})".format(self.read_fail)
@@ -1463,7 +1368,7 @@ class P340Panel(tk.Frame):
             mode, tail, "开" if self.pump_on else "关",
             "锁定" if self.lock_on else "松轴",
             self.frames, elapsed_ms,
-            " | 演示 J{}".format(active + 1) if active >= 0 else "", warn))
+            "", warn))
 
     # ---------------------------------------------------------------- 绘图
     @staticmethod
@@ -1679,9 +1584,7 @@ class P340Panel(tk.Frame):
                    if cell >= 62 else "J{}".format(i+1))
             c.create_text(i*cell+cell/2, 15, text=txt,
                           fill="#FFFFFF" if on else JOINT_COLORS[i], font=FONT_TINY)
-        state = ("当前演示 J{}".format(self.active_joint+1)
-                 if self.active_joint >= 0 else "四轴联动")
-        hint = ("拖动旋转 | 滚轮缩放 | 双击复位    " + state) if W >= 470 else state
+        hint = "拖动旋转 | 滚轮缩放 | 双击复位" if W >= 470 else ""
         c.create_text(10, H-12, anchor="w", fill=MUTED, font=FONT_SMALL, text=hint)
         if W >= 430:
             c.create_text(W-10, H-12, anchor="e", fill=MUTED, font=FONT_TINY,
@@ -1780,19 +1683,18 @@ def panel_selftest():
         if w < 20:
             w = canvas.winfo_reqwidth()
 
-        # 1) 演示模式：拖动只改预览，不入队
-        panel.demo, panel.running = True, True
-        panel.motion.mark_homed()
+        # 1) 未连接：拖动被拦截，角度保持不变
+        panel.running = False
+        panel.motion.reset("自检：未连接")
         panel._refresh_home_badge()
         before = panel.last_angles[0]
         panel._bar_press(_Evt(w * 0.85), 0)
-        panel._bar_drag(_Evt(w * 0.90), 0)
         panel._bar_release(_Evt(w * 0.90), 0)
-        assert panel.last_angles[0] != before, "演示拖动未更新预览"
-        assert panel.source is None, "演示模式不应产生串口数据源"
+        assert panel.last_angles[0] == before, "未连接仍能拖动角度"
+        assert panel.source is None
 
-        # 2) 真机未回零：拖动被拦截，角度保持不变
-        panel.demo = False
+        # 2) 已连接但未回零：拖动被拦截，角度保持不变
+        panel.running = True
         panel.motion.reset("自检：未回零")
         panel._refresh_home_badge()
         panel.source = _FakeSource()
@@ -1836,8 +1738,7 @@ def panel_selftest():
 
         # 6) 真机链路：用假 robot 走一遍 G28 → 相对指令 → 未回零拦截
         from p340_motion import _FakeRobot
-        panel.demo = False
-        src = _P340Source(panel.profile, "COM_TEST", 115200, False, lambda: 3,
+        src = _P340Source(panel.profile, "COM_TEST", 115200, lambda: 3,
                           motion=panel.motion)
         src.robot = _FakeRobot(True)
         msgs = []
@@ -1857,12 +1758,11 @@ def panel_selftest():
 
         # 6b) 回零失败也必须回调 home_done，按钮不得卡死在「回零中」
         done = []
-        panel.demo = False
         panel.motion.reset("测试：未回零")
         _real_g28 = motion_mod.g28
         motion_mod.g28 = lambda _robot, timeout=30: False
         try:
-            src_fail = _P340Source(panel.profile, "COM_TEST", 115200, False, lambda: 3,
+            src_fail = _P340Source(panel.profile, "COM_TEST", 115200, lambda: 3,
                                    motion=panel.motion)
             src_fail.robot = _FakeRobot(False)
             src_fail.on_home_done = done.append
@@ -1898,8 +1798,8 @@ def panel_selftest():
         assert any("已松轴" in m for m in msgs), "松轴提示未回报"
 
         # 8) 操作记录：开关留痕、撤销回到前一状态、重做再切回去
-        panel.demo, panel.running = True, True
-        panel.source = None
+        panel.running = True
+        panel.source = _FakeSource()
         panel.ops.clear()
         panel.redo_ops.clear()
         panel.pump_on, panel.lock_on = False, True
@@ -1923,9 +1823,11 @@ def panel_selftest():
         panel.ops.clear(); panel.redo_ops.clear()
         panel._push_op("joint", axis=0, delta=12.0, target=12.0, text="J1 +12")
         panel.motion.commit(0, 12.0)
+        panel.source.cmds.clear()
         panel._rollback()
-        assert panel.motion.joints[0] == 0.0, "关节撤销未反向回零位: {}".format(
-            panel.motion.joints)
+        assert panel.source.cmds and panel.source.cmds[-1][0] == "send", "关节撤销未入队"
+        assert panel.source.cmds[-1][1][1] == 0.0, "关节撤销未反向回零位: {}".format(
+            panel.source.cmds)
 
         # 10) 默认绝对模式 + 串口读回优先于软件模型
         assert panel.motion.mode == motion_mod.MODE_ABS, "默认应为绝对 G90"
@@ -1957,5 +1859,5 @@ def panel_selftest():
     return True
 
 
-__all__ = ["P340Panel", "DEMO_PRESETS", "demo_angles", "panel_selftest",
+__all__ = ["P340Panel", "panel_selftest",
            "pose3d_selftest"]

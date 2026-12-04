@@ -2,15 +2,13 @@
 """myCobot 280 M5 六关节角度实时监控 + 六轴 3D 姿态动画。
 
 用法：
-    .venv\\Scripts\\python.exe joint_monitor.py                # 启动界面（自动演示）
-    .venv\\Scripts\\python.exe joint_monitor.py --demo          # 强制演示模式
+    .venv\\Scripts\\python.exe joint_monitor.py                # 启动界面（连接机械臂）
     .venv\\Scripts\\python.exe joint_monitor.py --selftest      # 无界面自检
     .venv\\Scripts\\python.exe joint_monitor.py --model 320     # 新增：适配 myCobot 320 M5
 
 真机模式按型号通过 robot_profiles 工厂创建驱动（280 → MyCobot280，
 320 → MyCobot320）读取 get_angles() / get_coords()；默认型号仍为 280 M5。
 型号参数、关节限位与界面文案集中在 robot_profiles.py，详见 README_320.md。
-演示模式内置四种动作预设，无需硬件即可查看六轴联动动画。
 
 姿态视图用纯 Python 3x3 旋转矩阵构造六自由度串联运动链，正交投影到
 tkinter Canvas。轴向按官方 myCobot 280 URDF 的 Wrist Pitch / Roll / Yaw 球腕：
@@ -22,10 +20,9 @@ J5 腕翻滚（局部 Z，连杆轴）；J6 腕偏摆（局部 Y）。
 ============================================================
 架构总览（教学用，按「数据从哪来 → 怎么算 → 画到哪」阅读）
 ============================================================
-1) 数据源层（真机 / 演示两态统一封装）
-   AngleSource.read()       —— 统一返回 (六轴角度, 坐标, 耗时, 活动关节)。
-                             演示模式用正弦函数造数据；真机模式走串口读 get_angles()。
-   AngleSource.send_angle() —— 真机模式下把单个关节角度下发到机械臂。
+1) 数据源层
+   AngleSource.read()       —— 走串口读 get_angles()，返回 (六轴角度, 坐标, 耗时)。
+   AngleSource.send_angle() —— 把单个关节角度下发到机械臂。
    Reader                   —— 继承 threading.Thread 的后台采样线程，
                              串口 I/O 不阻塞界面，结果经 queue 队列投递给主线程。
 
@@ -97,7 +94,6 @@ SIDE_PAD = 10
 TIP_FULL = (
     "轴向：J1 基座 / J2 肩 / J3 肘 / J4 腕俯仰 / J5 腕翻滚 / J6 腕偏摆\n"
     "六个彩色圆环标出旋转轴；腕部 J4/J5/J6 三轴两两垂直。\n"
-    "「逐关节演示」每 2.5 秒只摆动一个关节，便于逐个观察。\n"
     "几何为串联链示意（含可视化连杆长度），非精确 DH 运动学解算。\n\n"
     "真机接入：外接 12V 电源，Basic 屏进入 Transponder 按 A 显示\n"
     "Atom: OK；读数一直为 -- 时检查 COM 口与波特率 115200。"
@@ -117,8 +113,6 @@ FONT_UI_B = ("Microsoft YaHei UI", 10, "bold")
 FONT_NUM = ("Consolas", 17, "bold")
 FONT_SMALL = ("Microsoft YaHei UI", 9)
 FONT_TINY = ("Microsoft YaHei UI", 8)
-
-DEMO_PRESETS = ("自由摆动", "逐关节演示", "抓取循环", "归零静止")
 
 # 姿态几何（可视化用长度单位，非真实 mm）
 BASE_H = 30.0
@@ -362,80 +356,25 @@ def lerp_angles(cur, tgt, factor=0.22):
 
 # ---------------------------------------------------------------- 数据源
 class AngleSource:
-    """统一真机 / 演示两种数据源。
+    """真机数据源：上层只调用 read() / send_*()，串口细节封装在类内。"""
 
-    设计目的：让上层（界面）不用关心数据是「真的串口读到的」还是「演示造出来的」，
-    只需调用 read() / send_angle() 两个接口。这是典型的「策略/适配」思想——
-    把变化的部分（数据来源）隔离在一个类里。
-
-    演示模式（demo=True）：用正弦函数生成角度，无需硬件即可看到机械臂动画。
-    真机模式（demo=False）：通过 pymycobot 驱动走串口读写真实角度。
-    """
-
-    def __init__(self, port, baud, demo, preset=DEMO_PRESETS[0], profile=None):
+    def __init__(self, port, baud, profile=None):
         self.port = port
         self.baud = baud
-        self.demo = demo
-        self.preset = preset
         self.profile = profile or profiles.get_profile(profiles.DEFAULT_MODEL)
-        self.mc = None                     # 真机驱动对象（演示模式下为 None）
+        self.mc = None
         self._n = 0
         self._coords = None
-        self.active = -1        # 当前演示关节索引，-1 表示无高亮
-        self._io_lock = threading.Lock()   # 串口访问锁：采样线程与指令线程串行化，避免命令/响应交错
+        self._io_lock = threading.Lock()   # 串口访问锁：采样线程与指令线程串行化
 
     def open(self):
-        if self.demo:
-            return
         if not self.port:
             raise ValueError("未选择串口，请先点击「刷新」扫描端口")
         self.mc = profiles.create_robot(self.profile, self.port, self.baud)
 
-    @staticmethod
-    def demo_angles(t, preset):
-        """返回 (六轴角度, 当前活动关节索引)。全部预设均驱动 J1..J6。"""
-        if preset == "归零静止":
-            return [0.0] * 6, -1
-
-        if preset == "逐关节演示":
-            slot = int(t / 2.5)
-            idx = slot % 6
-            phase = (t - slot * 2.5) / 2.5
-            base = [0.0, -30.0, 65.0, -35.0, 0.0, 0.0]
-            base[idx] += 55.0 * math.sin(2.0 * math.pi * phase)
-            return [round(x, 2) for x in base], idx
-
-        if preset == "抓取循环":
-            w = 2.0 * math.pi * (t % 8.0) / 8.0
-            vals = [
-                48.0 * math.sin(w),
-                -22.0 + 26.0 * math.cos(w),
-                52.0 + 20.0 * math.sin(w + 0.6),
-                -32.0 + 18.0 * math.cos(w + 1.1),
-                55.0 * math.sin(2.0 * w),
-                85.0 * math.sin(w + 0.9),
-            ]
-            return [round(x, 2) for x in vals], -1
-
-        # 自由摆动：六个关节不同频率 + 直流偏置，零位之外呈自然弯折姿态
-        vals = [
-            60.0 * math.sin(0.42 * t),
-            -28.0 + 30.0 * math.sin(0.55 * t + 0.7),
-            62.0 + 26.0 * math.sin(0.70 * t + 1.4),
-            -32.0 + 22.0 * math.sin(0.85 * t + 2.1),
-            70.0 * math.sin(0.63 * t + 2.8),
-            100.0 * math.sin(0.38 * t + 3.5),
-        ]
-        return [round(x, 2) for x in vals], -1
-
     def read(self):
-        """返回 (angles, coords, elapsed_ms, active_joint)。"""
+        """返回 (angles, coords, elapsed_ms, active_joint=-1)。"""
         t0 = time.perf_counter()
-        if self.demo:
-            angles, self.active = self.demo_angles(time.monotonic(), self.preset)
-            return angles, None, (time.perf_counter() - t0) * 1000.0, self.active
-
-        self.active = -1
         self._n += 1
         with self._io_lock:
             try:
@@ -463,7 +402,7 @@ class AngleSource:
 
     def send_angle(self, joint_id, degree, speed=60):
         """向机械臂发送单个关节角度（1~6）。成功返回 None，失败返回错误信息。"""
-        if self.demo or self.mc is None:
+        if self.mc is None:
             return None
         try:
             with self._io_lock:
@@ -474,7 +413,7 @@ class AngleSource:
 
     def set_gripper_state(self, flag, speed=50):
         """夹爪开关：flag 0=打开 / 1=闭合 / 254=释放。成功返回 None，失败返回错误信息。"""
-        if self.demo or self.mc is None:
+        if self.mc is None:
             return None
         try:
             with self._io_lock:
@@ -485,7 +424,7 @@ class AngleSource:
 
     def set_gripper_value(self, value, speed=50):
         """夹爪精细开度 0~100。成功返回 None，失败返回错误信息。"""
-        if self.demo or self.mc is None:
+        if self.mc is None:
             return None
         try:
             with self._io_lock:
@@ -496,7 +435,7 @@ class AngleSource:
 
     def get_gripper_value(self):
         """读取夹爪当前开度；失败返回 None。"""
-        if self.demo or self.mc is None:
+        if self.mc is None:
             return None
         try:
             with self._io_lock:
@@ -516,7 +455,7 @@ class AngleSource:
             value>=50 张开 → flag 0；value<50 闭合 → flag 1。
         成功返回 None，失败返回错误信息。
         """
-        if self.demo or self.mc is None:
+        if self.mc is None:
             return None
         try:
             with self._io_lock:
@@ -593,7 +532,7 @@ class MonitorApp(tk.Tk):
       _animate() 约 30 FPS —— 独立插值并重绘 3D 视图，画面更流畅。
     """
 
-    def __init__(self, force_demo=False, model=profiles.DEFAULT_MODEL):
+    def __init__(self, model=profiles.DEFAULT_MODEL):
         super().__init__()
         self.profile = profiles.get_profile(model)
         self.model_var = tk.StringVar(value=self.profile.key)   # 选择卡 / 状态栏下拉共用
@@ -675,9 +614,6 @@ class MonitorApp(tk.Tk):
         self._draw_pose(self.pose_angles)          # 零位立即可见
         self.after(40, self._poll)
         self.after(33, self._animate)              # 3D 视图独立 ~30 FPS 插值
-        if force_demo or self.demo_var.get():
-            self.demo_var.set(True)
-            self.after(300, self._auto_start_demo)
 
     def _window_title(self):
         suffix = ("四轴码垛臂监控" if self.profile.key == "p340"
@@ -687,7 +623,7 @@ class MonitorApp(tk.Tk):
     def _switch_view(self, prof):
         """P340 切到独立四轴面板；280/320 用原六轴视图。
 
-        仅替换 Canvas window 项，六轴渲染、数据源、演示预设一律不动。
+        仅替换 Canvas window 项，六轴渲染与数据源一律不动。
         """
         if prof.key == "p340":
             # 记忆功能仅用于六轴（280/320），切到四轴前停止循环执行
@@ -695,8 +631,9 @@ class MonitorApp(tk.Tk):
                 self._memory_stop_play()
             if self.p340_view is None:
                 import p340_view
-                self.p340_view = p340_view.P340Panel(self.host_canvas,
-                                                     on_status=self._set_status)
+                self.p340_view = p340_view.P340Panel(
+                    self.host_canvas, on_status=self._set_status,
+                    on_model_change=self._on_model_requested)
             target = self.p340_view
         else:
             target = self.body
@@ -704,10 +641,6 @@ class MonitorApp(tk.Tk):
         self.host_canvas.configure(scrollregion=(
             0, 0, max(840, self.host_canvas.winfo_width()),
             max(BODY_MIN_H, self.host_canvas.winfo_height())))
-
-    def _auto_start_demo(self):
-        if not self.running and self.demo_var.get():
-            self._start()
 
     # ---- 布局
     def _build_toolbar(self):
@@ -738,20 +671,7 @@ class MonitorApp(tk.Tk):
         ttk.Combobox(bar, textvariable=self.interval_var, width=7, state="readonly", font=FONT_UI,
                      values=("100 ms", "200 ms", "500 ms", "1000 ms")).grid(row=0, column=6, padx=4)
 
-        self.demo_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(bar, text="演示模式", variable=self.demo_var, bg=CARD, fg=TEXT,
-                       font=FONT_UI, activebackground=CARD, selectcolor=CARD,
-                       command=self._on_demo_toggle).grid(row=0, column=7, padx=(6, 2))
-
-        tk.Label(bar, text="动作", bg=CARD, fg=TEXT, font=FONT_UI_B).grid(
-            row=0, column=8, padx=(6, 4))
-        self.preset_var = tk.StringVar(value=DEMO_PRESETS[0])
-        cb = ttk.Combobox(bar, textvariable=self.preset_var, width=10, state="readonly",
-                          font=FONT_UI, values=DEMO_PRESETS)
-        cb.grid(row=0, column=9, padx=4)
-        cb.bind("<<ComboboxSelected>>", self._on_preset_change)
-
-        self.run_btn = tk.Button(bar, text="开始采集", command=self._toggle_run, font=FONT_UI_B,
+        self.run_btn = tk.Button(bar, text="连接机械臂", command=self._toggle_run, font=FONT_UI_B,
                                  bg="#2563EB", fg="white", relief="flat", padx=12, pady=4)
         self.run_btn.grid(row=0, column=11, padx=(6, 8), pady=8, sticky="e")
 
@@ -996,7 +916,7 @@ class MonitorApp(tk.Tk):
     def _build_status(self):
         bar = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=GRID)
         bar.pack(fill="x", padx=12, pady=(4, 12))
-        self.status = tk.Label(bar, text="就绪 · 未开始采集", bg=CARD, fg=MUTED,
+        self.status = tk.Label(bar, text="就绪 · 未连接机械臂", bg=CARD, fg=MUTED,
                                font=FONT_SMALL, anchor="w")
         self.status.pack(side="left", padx=12, pady=7)
         self.src_label = tk.Label(bar, text="依赖: " + bootstrap.SOURCE, bg=CARD, fg=MUTED,
@@ -1087,33 +1007,20 @@ class MonitorApp(tk.Tk):
                 self.port_var.set(ports[0])
         else:
             self.port_var.set("")
-            if not self.running:
-                self.demo_var.set(True)       # 没有硬件时自动切到演示模式
-        self._set_status("扫描到 {} 个串口".format(len(ports)) if ports else "未发现串口，已切换到演示模式")
+        self._set_status("扫描到 {} 个串口".format(len(ports)) if ports
+                         else "未发现串口，请检查驱动与连接后点「刷新」")
 
-    def _on_demo_toggle(self):
-        if self.demo_var.get():
-            self._set_status("演示模式：使用模拟数据，不连接串口")
-        else:
-            self._set_status("真机模式：请确认 COM 口与 115200 波特率")
-
-    def _on_preset_change(self, _evt=None):
-        if self.profile.key == "p340":
-            if self.p340_view is not None:
-                self.p340_view.set_preset(self.preset_var.get())
-            else:
-                self._set_status("演示动作切换为：" + self.preset_var.get())
-            return
-        if self.reader is not None and self.running:
-            self.reader.source.preset = self.preset_var.get()
-        self._set_status("演示动作切换为：" + self.preset_var.get())
+    def _on_model_requested(self, key):
+        """P340 面板左列型号卡请求切换：先同步主程序选择变量，再走统一切换逻辑。"""
+        self.model_var.set(key)
+        self._on_model_change()
 
     def _on_model_change(self, _evt=None):
-        """新增：切换 280 / 320 型号；采集中禁止切换以免驱动与参数错配。"""
+        """切换 280 / 320 / P340 型号；连接中禁止切换以免驱动与参数错配。"""
         key = self.model_var.get()
         if self.running:
             self.model_var.set(self.profile.key)
-            self._set_status("采集中不能切换型号，请先点击「停止采集」")
+            self._set_status("连接中不能切换型号，请先点击「断开机械臂」")
             return
         try:
             prof = profiles.get_profile(key)
@@ -1122,6 +1029,9 @@ class MonitorApp(tk.Tk):
             self._set_status(str(exc))
             return
         self.profile = prof
+        self.model_var.set(key)
+        if self.p340_view is not None:
+            self.p340_view.model_var.set(key)
         self.title(self._window_title())
         self._switch_view(prof)
         self.limit_caption.configure(
@@ -1148,13 +1058,13 @@ class MonitorApp(tk.Tk):
             self._start()
 
     def _start(self):
-        """开始采集：创建数据源 + 后台采样线程并启动。
+        """连接机械臂：用选中的串口 + 波特率创建驱动并启动后台采样线程。
 
-        演示模式：不连串口，数据由 AngleSource 内部的正弦函数生成；
-        真机模式：用当前选中的串口 + 波特率创建驱动。
         P340 走独立的四轴面板，其余型号统一走 Reader 采样线程。
         """
-        demo = self.demo_var.get()
+        if not self.port_var.get():
+            self._set_status("请先点「刷新」选择串口")
+            return
         try:
             baud = int(self.baud_var.get())
         except ValueError:
@@ -1164,38 +1074,36 @@ class MonitorApp(tk.Tk):
         if self.profile.key == "p340":
             if self.p340_view is None:
                 self._switch_view(self.profile)
-            self.p340_view.start("" if demo else self.port_var.get(), baud, demo, interval,
-                                 preset=self.preset_var.get())
+            self.p340_view.start(self.port_var.get(), baud, interval)
             self.running = True
             self.frames = 0
             self.history = []
-            self.run_btn.config(text="停止采集", bg="#DC2626")
+            self.run_btn.config(text="断开机械臂", bg="#DC2626")
             return
-        src = AngleSource("" if demo else self.port_var.get(), baud, demo,
-                          self.preset_var.get(), profile=self.profile)
+        src = AngleSource(self.port_var.get(), baud, profile=self.profile)
         self.reader = Reader(src, interval, self.q)
         self.running = True
         self.frames = 0
         self.history = []
-        self.run_btn.config(text="停止采集", bg="#DC2626")
-        self._set_status("连接中..." if not demo else "演示模式采集中...")
+        self.run_btn.config(text="断开机械臂", bg="#DC2626")
+        self._set_status("连接中...")
         self.reader.start()
 
     def _stop(self):
-        """停止采集：置停止标志让采样线程退出，并顺带停掉循环执行。"""
+        """断开机械臂：置停止标志让采样线程退出，并顺带停掉循环执行。"""
         if self.reader is not None:
             self.reader.stop_evt.set()
         if self.p340_view is not None:
             self.p340_view.stop()
-        # 停止采集时同时停止循环执行（真机指令依赖采集线程/驱动）
+        # 断开机械臂时同时停止循环执行（真机指令依赖采集线程/驱动）
         if getattr(self, "mem_player", None) is not None and self.mem_player.running:
             self._memory_stop_play()
         # 同步停止往复循环
         if getattr(self, "pingpong_player", None) is not None and self.pingpong_player.running:
             self._stop_pingpong()
         self.running = False
-        self.run_btn.config(text="开始采集", bg="#2563EB")
-        self._set_status("已停止采集")
+        self.run_btn.config(text="连接机械臂", bg="#2563EB")
+        self._set_status("已断开机械臂")
 
     def _set_status(self, text):
         self.status.config(text=text)
@@ -1253,17 +1161,16 @@ class MonitorApp(tk.Tk):
             while True:
                 kind, payload = self.q.get_nowait()
                 if kind == "ready":
-                    self._set_status("采集中...")
-                    # 真机连接成功（非演示）时自动把六关节归零一次
-                    if not self.demo_var.get():
-                        self._zero_all()
+                    self._set_status("读取中...")
+                    # 连接成功时自动把六关节归零一次
+                    self._zero_all()
                 elif kind == "error":
                     self._set_status("错误: " + str(payload))
                     self.running = False
-                    self.run_btn.config(text="开始采集", bg="#2563EB")
+                    self.run_btn.config(text="连接机械臂", bg="#2563EB")
                 elif kind == "closed":
                     self.running = False
-                    self.run_btn.config(text="开始采集", bg="#2563EB")
+                    self.run_btn.config(text="连接机械臂", bg="#2563EB")
                 elif kind == "data" and self.running:
                     self._update(*payload)
         except queue.Empty:
@@ -1271,7 +1178,7 @@ class MonitorApp(tk.Tk):
         if (self.profile.key == "p340" and self.p340_view is not None
                 and self.running and not self.p340_view.running):
             self.running = False
-            self.run_btn.config(text="开始采集", bg="#2563EB")
+            self.run_btn.config(text="连接机械臂", bg="#2563EB")
         self.after(40, self._poll)
 
     def _animate(self):
@@ -1309,13 +1216,10 @@ class MonitorApp(tk.Tk):
         self._draw_trend()
         # 3D 姿态由 _animate 以 ~30 FPS 插值绘制，此处不直接重绘
 
-        mode = "演示" if self.demo_var.get() else "真机 " + self.port_var.get()
-        extra = " | 演示 J{}".format(active + 1) if active >= 0 else ""
         over = profiles.over_limit(self.profile, angles)
         warn = " | 超限位 J{}".format(",".join(str(j) for j in over)) if over else ""
-        self._set_status("{} | {} | 采样 {} | 帧 {} | 读取 {:.1f} ms{}{}".format(
-            mode, self.preset_var.get(), self.interval_var.get(), self.frames,
-            elapsed_ms, extra, warn))
+        self._set_status("真机 {} | 采样 {} | 帧 {} | 读取 {:.1f} ms{}".format(
+            self.port_var.get(), self.interval_var.get(), self.frames, elapsed_ms, warn))
 
     # ---- 2D 绘图
     @staticmethod
@@ -1397,7 +1301,7 @@ class MonitorApp(tk.Tk):
                        JOINT_COLORS[idx], self.profile.display_limit)
         if abs(new_val - before) > 0.01:
             self._record_op("angle", before, new_val, joint_id=idx + 1)
-        if not self.demo_var.get() and self.reader is not None:
+        if self.reader is not None:
             res = self.reader.source.send_angle(idx + 1, new_val)
             if res is not None:
                 self._set_status("发送 J{} -> {:+.2f}°：{}".format(
@@ -1409,7 +1313,6 @@ class MonitorApp(tk.Tk):
         连接成功自动归零也走此方法（auto=True 时静默，不弹额外提示）。
         每个关节都归到 0°，真机模式下逐关节发送 send_angle(j, 0)。
         """
-        demo = self.demo_var.get()
         sent_any = False
         for idx in range(6):
             before = self.sent_angles[idx]
@@ -1422,11 +1325,11 @@ class MonitorApp(tk.Tk):
                            JOINT_COLORS[idx], self.profile.display_limit)
             if abs(0.0 - before) > 0.01:
                 self._record_op("angle", before, 0.0, joint_id=idx + 1)
-            if not demo and self.reader is not None:
+            if self.reader is not None:
                 self.reader.source.send_angle(idx + 1, 0.0)
                 sent_any = True
-        if demo or self.reader is None:
-            self._set_status("六关节已归零（演示模式，未发送）")
+        if self.reader is None:
+            self._set_status("六关节已归零（未连接，未发送）")
         elif sent_any:
             self._set_status("六关节已归零并发送")
 
@@ -1469,14 +1372,14 @@ class MonitorApp(tk.Tk):
         self.target_angles[idx] = new_val
         self.pose_angles[idx] = new_val
 
-        # 记录本次拖动操作（无论演示/真机都记录，便于回滚与审计）
+        # 记录本次拖动操作（便于回滚与审计）
         before = self.sent_angles[idx]
         if abs(new_val - before) > 0.01:
             self._record_op("angle", before, new_val, joint_id=idx + 1)
             self.sent_angles[idx] = new_val
 
         # 真机模式：松开后发送到机械臂
-        if not self.demo_var.get() and self.reader is not None:
+        if self.reader is not None:
             res = self.reader.source.send_angle(idx + 1, new_val)
             if res is not None:
                 self._set_status("发送 J{} -> {:+.2f}°：{}".format(
@@ -1529,13 +1432,13 @@ class MonitorApp(tk.Tk):
         self._draw_gripper_bar()
 
     def _gripper_send_value(self, val):
-        # 记录操作（无论演示/真机）
+        # 记录操作
         before = self.sent_gripper
         if abs(val - before) > 0:
             self._record_op("gripper", before, val, method="value")
             self.sent_gripper = val
-        if self.demo_var.get() or self.reader is None:
-            self._set_status("夹爪开度 {} %（演示模式，未发送）".format(val))
+        if self.reader is None:
+            self._set_status("夹爪开度 {} %（未连接，未发送）".format(val))
             return
         res = self.reader.source.send_gripper(val, method="value")
         self._set_status("夹爪开度 {} %：{}".format(val, "已发送" if res is None else res))
@@ -1546,8 +1449,8 @@ class MonitorApp(tk.Tk):
         if abs(100 - before) > 0:
             self._record_op("gripper", before, 100, method="state")
             self.sent_gripper = 100
-        if self.demo_var.get() or self.reader is None:
-            self._set_status("夹爪张开（演示模式，未发送）")
+        if self.reader is None:
+            self._set_status("夹爪张开（未连接，未发送）")
             return
         res = self.reader.source.send_gripper(100, method="state")
         self._set_status("夹爪张开：{}".format("已发送" if res is None else res))
@@ -1558,15 +1461,15 @@ class MonitorApp(tk.Tk):
         if abs(0 - before) > 0:
             self._record_op("gripper", before, 0, method="state")
             self.sent_gripper = 0
-        if self.demo_var.get() or self.reader is None:
-            self._set_status("夹爪闭合（演示模式，未发送）")
+        if self.reader is None:
+            self._set_status("夹爪闭合（未连接，未发送）")
             return
         res = self.reader.source.send_gripper(0, method="state")
         self._set_status("夹爪闭合：{}".format("已发送" if res is None else res))
 
     def _gripper_release_full(self):
-        if self.demo_var.get() or self.reader is None:
-            self._set_status("夹爪释放（演示模式，未发送）")
+        if self.reader is None:
+            self._set_status("夹爪释放（未连接，未发送）")
             return
         res = self.reader.source.set_gripper_state(254)
         self._set_status("夹爪释放：{}".format("已发送" if res is None else res))
@@ -1708,7 +1611,7 @@ class MonitorApp(tk.Tk):
             after = int(step.after)
             method = getattr(step, "method", None) or "value"
             self._replay_ui_queue.put(("gripper", after, method))
-            if self.reader is None or self.reader.source.demo:
+            if self.reader is None:
                 return
             self.reader.source.send_gripper(after, method)
             return
@@ -1824,10 +1727,10 @@ class MonitorApp(tk.Tk):
         rec = self.op_history.pop()
         self.redo_stack.append(rec)
         self._update_redo_btn()
-        if self.demo_var.get() or self.reader is None:
-            # 演示/无驱动：仅本地恢复显示，不发送指令
+        if self.reader is None:
+            # 未连接：仅本地恢复显示，不发送指令
             self._apply_local_value(rec, rec["before"])
-            self._set_status("已回滚 {}（演示模式，未发送）".format(self._fmt_op(rec)))
+            self._set_status("已回滚 {}（未连接，未发送）".format(self._fmt_op(rec)))
             self._refresh_op_list()
             return
         if self._apply_op_value(rec, rec["before"]):
@@ -1840,11 +1743,11 @@ class MonitorApp(tk.Tk):
             self._set_status("没有可重做的操作")
             return
         rec = self.redo_stack.pop()
-        if self.demo_var.get() or self.reader is None:
-            # 演示/无驱动：仅本地恢复显示，不发送指令
+        if self.reader is None:
+            # 未连接：仅本地恢复显示，不发送指令
             self.op_history.append(rec)
             self._apply_local_value(rec, rec["after"])
-            self._set_status("已重做 {}（演示模式，未发送）".format(self._fmt_op(rec)))
+            self._set_status("已重做 {}（未连接，未发送）".format(self._fmt_op(rec)))
             self._update_redo_btn()
             self._refresh_op_list()
             return
@@ -1965,7 +1868,7 @@ class MonitorApp(tk.Tk):
             self._replay_ui_queue.put(("pingpong_gripper", int(target)))
         else:
             self._replay_ui_queue.put(("pingpong_angle", rec["joint_id"], float(target)))
-        # 真机模式：发送指令（演示模式/无驱动则只更新本地显示）
+        # 已连接时发送指令，未连接则只更新本地显示
         if self.reader is None or self.reader.source.demo:
             return
         if rec["kind"] == "gripper":
@@ -2080,7 +1983,6 @@ class MonitorApp(tk.Tk):
            近的覆盖远的，无需真正的 3D 深度缓冲。
 
         关节编号文字不参与深度排序，始终最后画在最上层。
-        active 是高亮的关节索引（逐关节演示时标出当前活动的关节）。
         """
         c = self.pose
         c.delete("all")
@@ -2183,8 +2085,7 @@ class MonitorApp(tk.Tk):
             c.create_text(i * cell + cell / 2, 15, text=txt,
                           fill="#FFFFFF" if on else JOINT_COLORS[i], font=FONT_TINY)
 
-        state = "当前演示 J{}".format(active + 1) if active >= 0 else "六轴联动"
-        hint = ("拖动旋转视角 | 滚轮缩放 | 双击复位    " + state) if W >= 470 else state
+        hint = "拖动旋转视角 | 滚轮缩放 | 双击复位" if W >= 470 else ""
         c.create_text(10, H - 12, anchor="w", fill=MUTED, font=FONT_SMALL, text=hint)
         if W >= 430:
             c.create_text(W - 10, H - 12, anchor="e", fill=MUTED, font=FONT_TINY,
@@ -2210,8 +2111,7 @@ def selftest():
     """无界面自检：不启动 GUI，逐个验证核心模块的数学正确性并打印结果。
 
     覆盖内容：
-      - 四个演示预设都能产出合法的 6 个角度；
-      - 演示数据源 read() 正常；
+      - 数据源 read() 的字段校验（假驱动，无硬件）；
       - build_arm() 正运动学：连杆/关节数量正确、旋转矩阵正交；
       - project() 投影结果有限；
       - lerp_angles() 插值收敛且 ±180° 走最短路径；
@@ -2219,22 +2119,21 @@ def selftest():
       - 320 / P340 型号适配层、限位判断、P340 面板。
     全部通过时打印 SELFTEST_OK。运行方式：python joint_monitor.py --selftest
     """
-    src = AngleSource("", 115200, demo=True)
-    src.open()
-    for preset in DEMO_PRESETS:
-        src.preset = preset
-        for t in (0.0, 1.3, 2.6, 5.1, 8.7, 16.2):
-            vals, active = AngleSource.demo_angles(t, preset)
-            assert len(vals) == 6, "preset {} sample count".format(preset)
-            assert all(math.isfinite(v) for v in vals), "preset {} non-finite".format(preset)
-            assert -1 <= active < 6, "preset {} active index".format(preset)
-        print("PRESET_OK index={}".format(DEMO_PRESETS.index(preset)))
-    src.preset = DEMO_PRESETS[0]
+    # 假驱动：验证 AngleSource 的数据校验路径（无硬件也能跑）
+    class _FakeMC:
+        def get_angles(self):
+            return [12.5, -30.0, 65.0, -35.0, 40.0, 80.0]
+
+        def get_coords(self):
+            return [100.0, 0.0, 250.0, 0.0, 0.0, 0.0]
+
+    src = AngleSource("", 115200)
+    src.mc = _FakeMC()
     for i in range(3):
         angles, coords, ms, active = src.read()
-        assert angles is not None and len(angles) == 6, "demo 数据异常"
+        assert angles is not None and len(angles) == 6, "假驱动数据异常"
+        assert active == -1
         print("SAMPLE {} angles={} read_ms={:.2f}".format(i + 1, angles, ms))
-    src.close()
 
     arm = build_arm([12.5, -30.0, 65.0, -35.0, 40.0, 80.0])
     assert len(arm["segments"]) == 6, "连杆段数应为 6"
@@ -2306,18 +2205,6 @@ def selftest():
     p340_view.pose3d_selftest()
     print("P340_3D_OK orthogonal=True projection=True all_points_inside=True")
 
-    # 新增：四个演示预设在 3 / 4 轴下均合法、不越官方限位
-    assert tuple(p340_view.DEMO_PRESETS) == DEMO_PRESETS, "P340 预设与主动作下拉不一致"
-    for preset in DEMO_PRESETS:
-        for axes in (3, 4):
-            lim = p340.joint_limits_alt if axes == 4 else p340.joint_limits
-            for t in (0.0, 1.3, 2.6, 5.1, 8.7, 16.2):
-                vals, act = p340_view.demo_angles(t, preset, axes)
-                assert len(vals) == axes and all(math.isfinite(v) for v in vals)
-                assert -1 <= act < axes
-                assert not profiles.over_limit(p340, vals, lim), \
-                    "P340 预设 {} {} 轴越界: {}".format(preset, axes, vals)
-    print("P340_PRESET_OK presets={} axes=3/4 in_limits=True".format(len(DEMO_PRESETS)))
 
     assert profiles.over_limit(p340, [0, 100, 0]) == [2], "J2 超限未识别"
     assert profiles.over_limit(p340, [0, 0, 100]) == [3], "3 轴模式 J3 超限未识别"
@@ -2342,7 +2229,7 @@ def selftest():
 
 def pose_test():
     """创建真实 tkinter 窗口，遍历 3D 绘制与多尺寸自适应路径（自动化验证）。"""
-    app = MonitorApp(force_demo=False)
+    app = MonitorApp()
     app.withdraw()
     app.update()
     samples = (
@@ -2464,7 +2351,6 @@ def main():
         description="myCobot 280 / 320 M5 与 ultraArm P340 关节实时监控")
     ap.add_argument("--model", default=profiles.DEFAULT_MODEL, choices=profiles.model_keys(),
                     help="机械臂型号：280 默认 / 320 六轴 / p340 四轴码垛臂")
-    ap.add_argument("--demo", action="store_true", help="启动即进入演示模式并自动开始动画")
     ap.add_argument("--selftest", action="store_true", help="无界面自检并退出")
     ap.add_argument("--pose-test", action="store_true", help="创建窗口验证 3D 绘制后退出")
     ap.add_argument("--p340-test", action="store_true",
@@ -2481,7 +2367,7 @@ def main():
         assert p340_view.panel_selftest(), "P340 面板自检失败"
         print("P340_PANEL_SELFTEST_OK")
         return 0
-    app = MonitorApp(force_demo=args.demo, model=args.model)
+    app = MonitorApp(model=args.model)
     app.mainloop()
     return 0
 

@@ -100,7 +100,7 @@ class P340Motion:
         self.last_msg = "回零完成，角度已归零"
 
     def reset(self, why="未回零"):
-        """断开连接 / 重新上电 / 停止采集后必须回到未回零状态。"""
+        """断开连接 / 重新上电 / 断开机械臂后必须回到未回零状态。"""
         self.homed = False
         self.joints = [0.0, 0.0, 0.0, 0.0]
         self.live_angles = None
