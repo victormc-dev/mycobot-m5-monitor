@@ -17,7 +17,9 @@ import winreg
 import zipfile
 from pathlib import Path
 
-VERSION = "2.0.0"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from version import VERSION  # noqa: E402  发布版本唯一来源
+
 APP = "MyCobotMonitor"
 DISPLAY = "MyCobot Monitor {} (280/320/P340)".format(VERSION)
 LOCAL = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))

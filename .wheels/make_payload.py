@@ -12,6 +12,9 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+from version import VERSION  # noqa: E402  发布版本唯一来源
+
 SRC = ROOT / "dist" / "MyCobotMonitor"
 OUT = ROOT / "payload.zip"
 
@@ -46,7 +49,7 @@ def build() -> Path:
     with zipfile.ZipFile(OUT, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for p in files:
             z.write(p, p.relative_to(SRC).as_posix())
-        z.writestr("PAYLOAD_VERSION.txt", "2.0.0\n")
+        z.writestr("PAYLOAD_VERSION.txt", VERSION + "\n")
 
     with zipfile.ZipFile(OUT) as z:
         names = set(z.namelist())

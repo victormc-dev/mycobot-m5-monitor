@@ -14,7 +14,8 @@ ROOT = WHEELS.parent
 PY = Path(sys.executable)
 DIST = WHEELS / "dist"
 RELEASE = WHEELS / "release"
-VERSION = "2.0.0"
+sys.path.insert(0, str(WHEELS))
+from version import VERSION  # noqa: E402  发布版本唯一来源
 SEP = os.pathsep
 
 
@@ -46,6 +47,15 @@ def build_main():
         "--hidden-import", "p340_sorting.calib_store",
         "--hidden-import", "p340_sorting.flow",
         "--hidden-import", "PIL.ImageTk",
+        # cv2 5.x 的 __init__ 硬写 `import numpy.core.multiarray`（numpy 1.x 兼容 shim），
+        # 而 PyInstaller 6.11 的 numpy hook 只覆盖到 numpy 2.1，2.5 新增的
+        # `numpy._core._exceptions` 等纯 Python 子模块会漏 → 打包版 cv2 直接
+        # 报「requires numpy」。用 collect-submodules 全量收集，4MB 换稳定。
+        "--collect-submodules", "numpy",
+        "--collect-submodules", "cv2",
+        "--hidden-import", "numpy",
+        "--hidden-import", "numpy.core",
+        "--hidden-import", "numpy.core.multiarray",
         str(ROOT / "joint_monitor.py"),
     ]
     run(cmd, ROOT)

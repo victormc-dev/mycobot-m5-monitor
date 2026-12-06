@@ -195,11 +195,16 @@ v2 格式 `{version, centers, coords0}`）。画面里点空白处可把该点�
 | `v1.3.0` | 拖动角度条发指令 / 夹爪控制 / 操作记录撤销重做；四轴 P340 面板与 3D 姿态 |
 | `v1.4.0` | **P340 完成版**：回零门禁 + 相对增量 + 软件角度模型 + 吸泵 / 阻尼锁定 / 操作记录撤销重做；修复串口 `bytes` 写入与回零按钮卡死；附 Setup / Portable 安装包 |
 | `v2.0.0` | **动作记忆版**：280 新增动作记忆（勾选步骤保存 / 现场录制 / 循环与往复执行）+ 教学注释；含 P340 全部功能，附 Setup / Portable 安装包 |
-| `main` | 与 `v2.0.0` 同步 |
+| `v2.1.0` | **三板块版**：工具栏板块下拉并入串口栏（关节监控 / 传送带分拣 / 相机校准）；新增分拣板块（双 ultraArm + 传送带 + ArUco）；中心校准改为 coords0（视觉相对偏移 + 臂绝对坐标）；校准板块独立并内置**臂点动 JOG**（X/Y/Z/R 滑块 + G28 + 回读）；分拣日志精简为 10 行 + 「本次作业」统计；附 Setup / Portable 安装包 |
+| `main` | 与 `v2.1.0` 同步 |
 
 打包脚本在 `.wheels/`（已入库）：`python .wheels/build_all.py` 重建 Setup + Portable，
 `python .wheels/verify_setup.py` 做安装 / 自检 / 卸载端到端验证。工具链固定
 PyInstaller 6.11.1（清华源），载荷逐文件写入并断言 Tcl/Tk 与 P340 驱动齐全。
+发布版本号只在 `.wheels/version.py` 一处维护，`build_all` / `installer` / `make_payload` / `verify_setup`
+全部从它读；打包命令带 `--collect-submodules numpy cv2`——否则 numpy 2.5 的
+`numpy._core._exceptions` 等纯 Python 子模块会被漏收，打包版 cv2 报「requires numpy」，
+分拣 / 校准的视觉功能整个失效。
 
 ---
 
