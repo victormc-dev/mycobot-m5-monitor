@@ -1,27 +1,25 @@
 # coding=utf-8
-"""「传送带分拣」板块（新板块，整合 Desktop/P340Sorting_Completed 的整套流程）。
+"""「传送带分拣」板块（整合 Desktop/P340Sorting_Completed 的整套流程）。
 
-从主界面工具栏左侧的「板块」下拉进入，与「关节监控」共用主区。三列布局：
+从主界面工具栏左侧的「板块」下拉进入，与「关节监控」「相机校准」共用主区。
+三列布局：
 
-    左列 —— 设备与工艺参数（3 个串口 / 2 个相机 / 吸盘补偿 / 速度 / 目标块数）
-    中列 —— 启停控制 + **相机实时画面（含中心校准）** + 实时日志
+    左列 —— 设备与工艺参数（3 个串口 / 2 个相机序号 / 吸盘补偿 / 速度 / 目标块数）
+    中列 —— 启停控制 + 进度 + 实时日志（占满剩余高度，作业细节全在这里）
     右列 —— 手动调试（传送带正反转、两臂回零、吸泵、单帧识别）
 
-相机画面直接嵌在界面里（Canvas + PIL），不用另开 cv2 窗口：
-  · 绿色十字 = 画面几何中心；黄色十字 = 校准中心（可点画面任意处设定）
-  · 红点 = 当前识别到的 ArUco 码中心，底部实时显示与校准中心的像素/毫米偏差
-  · 中心坐标校准：读臂 M114 绝对坐标 → 减掉视觉偏移 → 得到 coords0（画面中心
-    对应的臂坐标），抓取目标 = coords0 + 视觉偏移，换工位不必逐点示教
+**本板块不放摄像头**：看画面与做中心校准都在「相机校准」板块，那里画面更大、
+操作更专注，也不会和作业抢相机。抓取基准 coords0 从 `calib_store` 读盘，
+每次「开始分拣」前重新读一次，所以校准板块改完回来直接生效，不用重启。
 
-所有阻塞操作（回零、识别、整套流程、预览读帧）都在后台线程执行，界面只通过
-queue 收消息，不出现「点一下按钮窗口白掉」的情况；分拣运行中禁用会抢串口的手动按钮。
+所有阻塞操作（回零、识别、整套流程）都在后台线程执行，界面只通过 queue 收消息，
+不出现「点一下按钮窗口白掉」的情况；分拣运行中禁用会抢串口的手动按钮。
 
 与 p340_view 一样，本模块不反向 import joint_monitor，颜色字体独立定义。
 """
 
 from __future__ import annotations
 
-import json
 import os
 import queue
 import threading
@@ -31,16 +29,10 @@ import tkinter as tk
 from tkinter import ttk
 
 from p340_sorting import arms as arms_mod
+from p340_sorting import calib_store
 from p340_sorting import calibration
 from p340_sorting import flow as flow_mod
 from p340_sorting import protocol, vision
-
-try:                                    # 内嵌画面依赖 Pillow；缺了只关画面，不拖垮板块
-    from PIL import Image, ImageTk
-    PIL_OK = True
-except Exception:                       # pragma: no cover
-    Image = ImageTk = None
-    PIL_OK = False
 
 # 与主界面一致的浅色主题
 BG = "#F4F6F9"
@@ -56,8 +48,10 @@ FONT_UI_B = ("Microsoft YaHei UI", 10, "bold")
 FONT_SMALL = ("Microsoft YaHei UI", 9)
 FONT_TINY = ("Microsoft YaHei UI", 8)
 FONT_MONO = ("Consolas", 8)
+FONT_BIG = ("Microsoft YaHei UI", 14, "bold")
 
 LOG_MAX = 400          # 日志保留行数，超出丢弃最旧的
+LOG_ROWS = 10          # 日志窗口固定行高（不随窗口拉伸）
 
 
 class SortingPanel(tk.Frame):
@@ -72,32 +66,18 @@ class SortingPanel(tk.Frame):
         self.dbg_feed = None             # 调试连接的两臂
         self.dbg_stack = None
         self._closing = False
+        self.started_at = None           # 本次作业起始时间（算用时）
+        self.elapsed_s = 0.0
 
-        # 实时画面
-        self.preview_evt = threading.Event()   # 置位 = 请求停止预览线程
-        self._preview_thread = None
-        self._preview_src = "feed"             # 预览哪台相机：feed / stack
-        self._photo = None                      # 必须持有引用，否则 Tk 会回收成空白
-        self._frame_buf = None                  # 最新帧 (rgb, w, h)，后台写、主线程读
-        self._frame_lock = threading.Lock()
-        self._marks = []                        # 最近一次识别结果（analyze 输出）
-        self._img_box = (0, 0, 1, 1)            # 画面在 Canvas 里的实际显示矩形
-        self._img_size = (1280, 720)
-        self._fps = 0.0
-
-        # 中心坐标校准：按相机序号存校准中心 (u, v)；coords0 按臂存 4 元坐标
-        self.calib, self.coords0 = self._load_calib()
-        self._arm_xyz = None                    # 最近一次「读臂坐标」的结果
-        self._arm_from = ""                     # 读的是哪条臂（feed / stack）
-        self._pick_mode = False                 # True = 下一次点击画面即设校准中心
+        # 抓取基准 coords0：由「相机校准」板块写入，这里只读（开始前重读一次）
+        self.coords0 = calib_store.load()[1]
 
         self._build()
         self.after(120, self._poll)
-        self.after(60, self._pump_frames)
         ok, msg = vision.deps_ready()
         self._log("依赖检查：" + msg)
         self._log("三台设备分别接 USB：拆垛臂 / 码垛臂 / 传送带，串口不可重复。")
-        self._log("点「开画面」可看相机实时图像，点画面任意处可将该点设为校准中心。")
+        self._log("看相机画面、做中心校准：切到「相机校准」板块。")
 
 
     # ---------------------------------------------------------------- 布局
@@ -132,11 +112,11 @@ class SortingPanel(tk.Frame):
 
         center = tk.Frame(body, bg=BG)
         center.grid(row=0, column=1, sticky="nsew")
-        center.grid_rowconfigure(1, weight=1)      # 画面吃掉剩余高度，日志固定矮
+        center.grid_rowconfigure(2, weight=1)      # 只有统计卡吃剩余高度，日志按行数定高
         center.grid_columnconfigure(0, weight=1)
         self._build_control(center)
-        self._build_preview(center)
         self._build_log(center)
+        self._build_stats(center)
 
         right = tk.Frame(body, bg=CARD, highlightthickness=1, highlightbackground=GRID)
         right.grid(row=0, column=2, sticky="nsew", padx=(8, 0))
@@ -256,78 +236,24 @@ class SortingPanel(tk.Frame):
                  bg=CARD, fg=MUTED, font=FONT_TINY, anchor="w").pack(
             fill="x", padx=10, pady=(0, 5))
 
-    def _build_preview(self, box):
-        """相机实时画面卡：画面 + 中心校准工具条。
-
-        画面用 Canvas 承载（不是 Label），因为要在图上叠"画面中心 / 校准中心"两条
-        十字线；点击画面任意位置即可把该点设为校准中心。
-        """
-        card = tk.Frame(box, bg=CARD, highlightthickness=1, highlightbackground=GRID)
-        card.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
-        card.grid_rowconfigure(1, weight=1)
-        card.grid_columnconfigure(0, weight=1)
-
-        head = tk.Frame(card, bg=CARD)
-        head.grid(row=0, column=0, sticky="ew", padx=10, pady=(6, 2))
-        tk.Label(head, text="相机画面", bg=CARD, fg=TEXT, font=FONT_UI_B).pack(side="left")
-        self.preview_btn = tk.Button(head, text="开画面", command=self.toggle_preview,
-                                     font=FONT_TINY, bg="#EDF1F6", fg=TEXT, relief="flat",
-                                     padx=8, pady=1)
-        self.preview_btn.pack(side="left", padx=(8, 4))
-        self.cam_src_var = tk.StringVar(value="拆垛相机")
-        src = ttk.Combobox(head, textvariable=self.cam_src_var, width=8, state="readonly",
-                           font=FONT_TINY, values=("拆垛相机", "码垛相机"))
-        src.pack(side="left", padx=2)
-        src.bind("<<ComboboxSelected>>", self._on_preview_src)
-        self.cam_src_box = src
-        self.preview_info = tk.Label(head, text="未开启", bg=CARD,
-                                     fg=MUTED, font=FONT_TINY)
-        self.preview_info.pack(side="right")
-
-        self.canvas = tk.Canvas(card, bg="#0B1220", height=200, highlightthickness=0,
-                                cursor="crosshair")
-        self.canvas.grid(row=1, column=0, sticky="nsew", padx=10)
-        self.canvas.bind("<Button-1>", self._on_canvas_click)
-        self.canvas.bind("<Configure>", lambda _e: self._redraw_frame())
-        self._canvas_hint()
-
-        foot = tk.Frame(card, bg=CARD)
-        foot.grid(row=2, column=0, sticky="ew", padx=10, pady=(3, 5))
-        self.calib_label = tk.Label(foot, text="校准中心：画面中心（未设）", bg=CARD, fg=MUTED,
-                                    font=FONT_TINY, anchor="w")
-        self.calib_label.pack(fill="x")
-        self.coords0_label = tk.Label(foot, text="coords0：未校准（读臂坐标 → 算中心）",
-                                      bg=CARD, fg=MUTED, font=FONT_TINY, anchor="w")
-        self.coords0_label.pack(fill="x")
-        btns = tk.Frame(foot, bg=CARD)
-        btns.pack(fill="x", pady=(2, 0))
-        for text, cmd in (("读臂坐标", self._read_arm_coords),
-                          ("算 coords0", self._calib_solve_coords0),
-                          ("清除", self._calib_clear),
-                          ("设为中心", self._calib_frame_center)):
-            tk.Button(btns, text=text, command=cmd, font=FONT_TINY, bg="#EDF1F6", fg=TEXT,
-                      relief="flat", padx=5, pady=1).pack(side="left", padx=(0, 3))
-
-    def _canvas_hint(self):
-        self.canvas.delete("hint")
-        cw, ch = max(self.canvas.winfo_width(), 320), max(self.canvas.winfo_height(), 150)
-        self.canvas.create_text(cw // 2, ch // 2, text="点「开画面」显示相机实时图像",
-                                fill="#475569", font=FONT_SMALL, tags="hint")
-
     def _build_log(self, box):
+        """运行日志卡：固定 10 行高，超出滚动（不再撑满整列，别把界面吃掉）。"""
         card = tk.Frame(box, bg=CARD, highlightthickness=1, highlightbackground=GRID)
-        card.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        card.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        self.log_card = card
         head = tk.Frame(card, bg=CARD)
         head.pack(fill="x", padx=10, pady=(6, 2))
         tk.Label(head, text="运行日志", bg=CARD, fg=TEXT, font=FONT_UI_B).pack(side="left")
+        tk.Label(head, text="相机画面与中心校准在「相机校准」板块", bg=CARD, fg=MUTED,
+                 font=FONT_TINY).pack(side="left", padx=10)
         tk.Button(head, text="清空", command=self._clear_log, font=FONT_TINY, relief="flat",
                   bg="#EDF1F6", fg=TEXT, padx=6).pack(side="right")
         wrap = tk.Frame(card, bg=CARD)
-        wrap.pack(fill="x", padx=10, pady=(0, 6))
-        self.log_text = tk.Text(wrap, height=3, width=40, bg="#0F172A", fg="#E2E8F0",
+        wrap.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+        self.log_text = tk.Text(wrap, height=LOG_ROWS, width=40, bg="#0F172A", fg="#E2E8F0",
                                 insertbackground="#E2E8F0", font=FONT_MONO,
                                 relief="flat", wrap="word", state="disabled",
-                                padx=3, pady=0, borderwidth=0, highlightthickness=0)
+                                padx=4, pady=2, borderwidth=0, highlightthickness=0)
         vsb = ttk.Scrollbar(wrap, orient="vertical", command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=vsb.set)
         vsb.pack(side="right", fill="y")
@@ -381,384 +307,61 @@ class SortingPanel(tk.Frame):
         tk.Frame(box, bg=GRID, height=1).pack(fill="x", padx=12, pady=3)
         tk.Label(box, text="标定提示", bg=CARD, fg=TEXT, font=FONT_SMALL).pack(
             anchor="w", padx=12)
-        tk.Label(box, text="抓取基准点 = 中列「算 coords0」的结果；未校准\n"
-                           "时回落官方示教值。相机内参在 p340_sorting/vision.py。",
+        tk.Label(box, text="抓取基准点来自「相机校准」板块算出的 coords0；\n"
+                           "未校准时回落官方示教值。相机内参在\n"
+                           "p340_sorting/vision.py。",
                  bg=CARD, fg=MUTED, font=FONT_TINY, justify="left").pack(
             anchor="w", padx=12, pady=(0, 10))
 
-    # ---------------------------------------------------------------- 实时画面
-    def _calib_path(self):
-        base = os.path.join(os.path.expanduser("~"), ".mycobot")
+    def _build_stats(self, box):
+        """本次作业统计卡：日志定高后，剩余高度留给数字，别再留一块黑底空白。"""
+        card = tk.Frame(box, bg=CARD, highlightthickness=1, highlightbackground=GRID)
+        card.grid(row=2, column=0, sticky="nsew", pady=(8, 0))
+        head = tk.Frame(card, bg=CARD)
+        head.pack(fill="x", padx=10, pady=(6, 4))
+        tk.Label(head, text="本次作业", bg=CARD, fg=TEXT, font=FONT_UI_B).pack(side="left")
+        self.stat_hint = tk.Label(head, text="尚未开始", bg=CARD, fg=MUTED, font=FONT_TINY)
+        self.stat_hint.pack(side="right")
+
+        tiles = tk.Frame(card, bg=CARD)
+        tiles.pack(fill="x", padx=10)
+        self.stat_labels = {}
+        specs = (("placed", "已码放", RUN_FG), ("fed", "已上料", TEXT),
+                 ("errors", "异常", BAD_FG), ("elapsed", "用时", TEXT))
+        for i, (key, cap, fg) in enumerate(specs):
+            tiles.grid_columnconfigure(i, weight=1)
+            tile = tk.Frame(tiles, bg="#F8FAFC", highlightthickness=1,
+                            highlightbackground=GRID)
+            tile.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 6, 0))
+            val = tk.Label(tile, text="0", bg="#F8FAFC", fg=fg, font=FONT_BIG)
+            val.pack(anchor="w", padx=9, pady=(6, 0))
+            tk.Label(tile, text=cap, bg="#F8FAFC", fg=MUTED, font=FONT_TINY).pack(
+                anchor="w", padx=9, pady=(0, 6))
+            self.stat_labels[key] = val
+
+        self.stat_base = tk.Label(card, text=self.calib_summary(), bg=CARD, fg=MUTED,
+                                  font=FONT_TINY, anchor="w", justify="left", wraplength=320)
+        self.stat_base.pack(fill="x", padx=10, pady=(6, 8))
+
+
+    # ---------------------------------------------------------------- 校准数据
+    def _reload_coords0(self):
+        """开始作业前重读校准文件：校准板块可能刚改过 coords0。"""
         try:
-            os.makedirs(base, exist_ok=True)
+            _centers, coords0 = calib_store.load()
         except Exception:
-            return os.path.join(os.path.expanduser("~"), ".mycobot_sorting_calib.json")
-        return os.path.join(base, "sorting_calib.json")
-
-    def _load_calib(self):
-        """读取校准中心与 coords0；文件坏了就当没有，绝不让它拦住启动。
-
-        兼容旧版格式（顶层就是 {相机序号: [u, v]}）。
-        """
-        empty = ({}, {})
-        try:
-            with open(self._calib_path(), "r", encoding="utf-8") as fh:
-                raw = json.load(fh)
-        except Exception:
-            return empty
-        if not isinstance(raw, dict):
-            return empty
-        centers_raw = raw.get("centers") if "centers" in raw else raw
-        centers = {}
-        for k, v in (centers_raw or {}).items():
-            try:
-                if isinstance(v, (list, tuple)) and len(v) == 2:
-                    centers[int(k)] = [float(v[0]), float(v[1])]
-            except (TypeError, ValueError):
-                continue
-        coords0 = {}
-        for k, v in (raw.get("coords0") or {}).items():
-            try:
-                if isinstance(v, (list, tuple)) and len(v) >= 3:
-                    coords0[str(k)] = [float(x) for x in v[:4]]
-            except (TypeError, ValueError):
-                continue
-        return centers, coords0
-
-    def _save_calib(self):
-        payload = {"version": 2,
-                   "centers": {str(k): v for k, v in self.calib.items()},
-                   "coords0": self.coords0}
-        try:
-            with open(self._calib_path(), "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, ensure_ascii=False, indent=1)
-        except Exception as exc:
-            self._log("校准值保存失败：{}".format(exc))
-
-    def _cam_index(self):
-        src = self.cam_src_var.get()
-        var = self.var_stack_cam if src == "码垛相机" else self.var_feed_cam
-        return self._num(var, 0, int)
-
-    def _pump_vars(self):
-        """当前预览相机对应的吸盘补偿输入框。"""
-        if self.cam_src_var.get() == "码垛相机":
-            return self.var_stack_px, self.var_stack_py
-        return self.var_feed_px, self.var_feed_py
-
-    def _on_preview_src(self, _evt=None):
-        if self._preview_thread is not None and self._preview_thread.is_alive():
-            self._stop_preview()
-            self.after(300, self._start_preview)      # 换相机 = 重开一次
-        self._update_calib_label()
-        self._redraw_frame(force=True)
-
-    def toggle_preview(self):
-        if self._preview_thread is not None and self._preview_thread.is_alive():
-            self._stop_preview()
-        else:
-            self._start_preview()
-
-    def _start_preview(self):
-        ok, msg = vision.deps_ready()
-        if not ok:
-            self._log(msg)
-            self.on_status("画面未开启：缺 opencv")
             return
-        if not PIL_OK:
-            self._log("未安装 Pillow，无法在界面内显示画面：pip install pillow")
-            return
-        idx = self._cam_index()
-        # 上一轮线程可能还在 release 相机，等它退出再开，避免两个线程抢同一个设备
-        if self._preview_thread is not None and self._preview_thread.is_alive():
-            self.preview_evt.set()
-            self._preview_thread.join(0.8)
-        self.preview_evt = threading.Event()
-        self._preview_thread = threading.Thread(
-            target=self._preview_loop, args=(idx, self.preview_evt), daemon=True)
-        self._preview_thread.start()
-        self.preview_btn.configure(text="关画面", bg="#FEE2E2", fg="#991B1B")
-        self.preview_info.configure(text="相机 {} 启动中…".format(idx))
-        self._log("打开相机 {} 实时画面".format(idx))
-        self.on_status("相机画面：相机 {}".format(idx))
+        self.coords0 = coords0 or {}
 
-    def pause_preview(self):
-        """切到别的板块时暂停取图（省 CPU、放相机），切回来自动恢复。"""
-        alive = self._preview_thread is not None and self._preview_thread.is_alive()
-        self._preview_was_on = alive
-        if alive:
-            self._stop_preview()
+    def calib_summary(self):
+        """当前生效的抓取基准，一句话描述（日志 / 状态栏用）。"""
+        parts = []
+        for key, name in (("feed", "拆垛"), ("stack", "码垛")):
+            c0 = self.coords0.get(key)
+            parts.append("{}臂 {}".format(
+                name, calibration.fmt_coords(c0) if c0 else "官方示教值"))
+        return "抓取基准： " + " | ".join(parts)
 
-    def resume_preview(self):
-        if getattr(self, "_preview_was_on", False):
-            self._preview_was_on = False
-            self._start_preview()
-
-    def _stop_preview(self):
-        self.preview_evt.set()
-        self.preview_btn.configure(text="开画面", bg="#EDF1F6", fg=TEXT)
-        self.preview_info.configure(text="已关闭")
-        self._photo = None
-        self.canvas.delete("frame")
-        self._canvas_hint()
-
-    def _preview_loop(self, idx, evt):
-        """后台读帧线程：取图 → 每 5 帧识别一次 → 叠加 → 交主线程显示。"""
-        cam = None
-        try:
-            cam = vision.ArucoCamera(idx, preview=False).open()
-            n = 0
-            while not evt.is_set() and not self._closing:
-                img = cam.read_frame()
-                n += 1
-                if n == 1 or n % 5 == 0:
-                    rows, corners, ids = cam.analyze(img)
-                    if corners is not None and len(corners) > 0:
-                        cam._cv.aruco.drawDetectedMarkers(img, corners, ids)
-                    self._marks = rows
-                    self.ui_q.put(("marks", len(rows)))
-                self._img_size = (img.shape[1], img.shape[0])
-                vision.overlay(img, self._marks, self.calib.get(int(idx)))
-                rgb = vision.to_rgb(img)
-                with self._frame_lock:
-                    self._frame_buf = (rgb, rgb.shape[1], rgb.shape[0])
-                evt.wait(0.055)                       # ≈18 fps，别把 CPU 吃满
-        except Exception as exc:
-            self.ui_q.put(("preview_err", "{}: {}".format(type(exc).__name__, exc)))
-        finally:
-            if cam is not None:
-                cam.close()
-            self.ui_q.put(("preview_stop", None))
-
-    def _pump_frames(self):
-        """主线程渲染 tick（~18 fps）：只在有新帧或画布尺寸变了才重绘。"""
-        try:
-            self._draw_frame()
-            if not self._closing and self.winfo_exists():
-                self.after(55, self._pump_frames)
-        except tk.TclError:
-            return
-
-    def _draw_frame(self):
-        if not PIL_OK:
-            return
-        with self._frame_lock:
-            buf, self._frame_buf = self._frame_buf, None
-        had_new = buf is not None
-        if had_new:
-            self._last_rgb = buf
-        buf = getattr(self, "_last_rgb", None)
-        if buf is None:
-            return
-        cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
-        if cw < 40 or ch < 40:
-            return
-        if not had_new and (cw, ch) == getattr(self, "_draw_size", None):
-            return                                    # 无新帧且尺寸未变，跳过重绘
-        rgb, w, h = buf
-        scale = min(cw / float(w), ch / float(h))
-        dw, dh = max(1, int(w * scale)), max(1, int(h * scale))
-        ox, oy = (cw - dw) // 2, (ch - dh) // 2
-        try:
-            resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR")
-            pil = Image.fromarray(rgb).resize((dw, dh), resample)
-            photo = ImageTk.PhotoImage(pil)
-        except Exception as exc:
-            self.preview_info.configure(text="画面渲染失败：{}".format(exc))
-            return
-        self.canvas.delete("hint")
-        self.canvas.delete("frame")
-        self.canvas.create_image(ox, oy, anchor="nw", image=photo, tags="frame")
-        self._photo = photo                           # 保住引用，否则图会消失
-        self._img_box = (ox, oy, dw, dh)
-        self._draw_size = (cw, ch)
-        # 帧率统计（1 秒窗口）
-        now = time.time()
-        self._fps_n = getattr(self, "_fps_n", 0) + 1
-        if now - getattr(self, "_fps_t0", 0) >= 1.0:
-            self._fps = self._fps_n / (now - getattr(self, "_fps_t0", now - 1))
-            self._fps_n, self._fps_t0 = 0, now
-            self.preview_info.configure(
-                text="相机 {} · {:.0f} fps · 识别 {} 个码".format(
-                    self._cam_index(), self._fps, len(self._marks)))
-
-    def _redraw_frame(self, force=False):
-        if force:
-            self._draw_size = None
-            self._last_rgb = getattr(self, "_last_rgb", None)
-        self._draw_frame()
-
-    # ---------------------------------------------------------------- 中心校准
-    def _on_canvas_click(self, evt):
-        """点画面任意处 = 把该点设为校准中心（像素坐标，按原图换算）。"""
-        ox, oy, dw, dh = self._img_box
-        if dw <= 1 or dh <= 1:
-            return
-        if not (ox <= evt.x <= ox + dw and oy <= evt.y <= oy + dh):
-            return
-        u = (evt.x - ox) / float(dw) * self._img_size[0]
-        v = (evt.y - oy) / float(dh) * self._img_size[1]
-        self._set_calib(u, v)
-
-    def _set_calib(self, u, v):
-        idx = int(self._cam_index())
-        self.calib[idx] = [round(float(u), 1), round(float(v), 1)]
-        self._save_calib()
-        self._log("相机 {} 校准中心 → ({:.0f}, {:.0f}) px".format(idx, u, v))
-        self._update_calib_label()
-        self._redraw_frame(force=True)
-
-    def _calib_frame_center(self):
-        w, h = self._img_size
-        self._set_calib(w / 2.0, h / 2.0)
-
-    def _calib_clear(self):
-        idx = int(self._cam_index())
-        which = self._which_arm()
-        changed = False
-        if idx in self.calib:
-            self.calib.pop(idx)
-            changed = True
-            self._log("相机 {} 校准中心已清除（回到画面中心）".format(idx))
-        if which in self.coords0:
-            self.coords0.pop(which)
-            changed = True
-            self._log("{}臂 coords0 已清除（回落原版示教值）".format(self._arm_name()))
-        if changed:
-            self._save_calib()
-        self._update_calib_label()
-        self._redraw_frame(force=True)
-
-    def _arm_name(self):
-        return "码垛" if self._which_arm() == "stack" else "拆垛"
-
-    def _which_arm(self):
-        """预览哪台相机，就用哪条臂做校准（拆垛相机 ↔ 拆垛臂）。"""
-        return "stack" if self.cam_src_var.get() == "码垛相机" else "feed"
-
-    def _arm_port(self):
-        key = "stack" if self._which_arm() == "stack" else "feed"
-        return self.port_vars[key].get().strip()
-
-    def _read_arm_coords(self):
-        """读对应臂的 M114 绝对坐标。
-
-        优先用「连接两臂（调试）」已经打开的串口；没连就临时开一次、读完立刻关，
-        避免和分拣流程抢串口。读之前必须已 G28 回零，否则坐标是上次的残值。
-        """
-        if self.flow is not None and self.flow.running:
-            self._log("分拣运行中串口被流程占用，先停止再读坐标")
-            return None
-        which = self._which_arm()
-        name = self._arm_name()
-        arm = self.dbg_stack if which == "stack" else self.dbg_feed
-        robot = getattr(arm, "robot", None) if arm is not None else None
-        tmp = None
-        try:
-            if robot is None:
-                port = self._arm_port()
-                if not port:
-                    self._log("请先在左列选择{}臂串口".format(name))
-                    return None
-                import bootstrap  # noqa: F401  venv 优先，回退 vendor
-                from pymycobot.ultraArm import ultraArm
-                tmp = ultraArm(port)
-                robot = tmp
-            import p340_motion
-            coords = p340_motion.read_coords(robot, timeout=1.2)
-        except Exception as exc:
-            self._log("读{}臂坐标失败：{}: {}".format(name, type(exc).__name__, exc))
-            return None
-        finally:
-            if tmp is not None:
-                try:
-                    tmp._serial_port.close()
-                except Exception:
-                    pass
-        if not coords or len(coords) < 3:
-            self._log("{}臂读坐标无应答：确认已 G28 回零、串口正确、波特率 115200".format(name))
-            return None
-        self._arm_xyz = [round(float(v), 2) for v in coords[:4]]
-        self._arm_from = which
-        self._log("{}臂 M114 读数 = {}".format(name, calibration.fmt_coords(self._arm_xyz)))
-        self._log("  前提：吸盘已贴住码面、第 4 轴已到抓取姿态；否则 coords0 会带上这个偏差")
-        self._update_calib_label()
-        self.on_status("{}臂坐标 {}".format(name, calibration.fmt_coords(self._arm_xyz)))
-        return self._arm_xyz
-
-    def _calib_solve_coords0(self):
-        """视觉相对偏移 + 臂绝对坐标 → coords0（画面中心对应的臂坐标）。
-
-        木块在画面里偏 (Δu, Δv)，臂已移到该木块正上方读到 (X, Y, Z)，
-        则画面中心那一点 = (X − 世界Δx, Y − 世界Δy)。世界偏移的轴与符号由
-        calibration.AXIS_MAP 给出，必须与 actions 里 `bx + x, by - y` /
-        `grab[0] + x, grab[1] + y` 的写法一致。
-        """
-        which = self._which_arm()
-        name = self._arm_name()
-        idx = int(self._cam_index())
-        off = vision.center_offset(self._marks, self.calib.get(idx), self._img_size)
-        if not off:
-            self._log("画面里没有识别到 ArUco 码：把木块摆进视野、开画面看清码再算")
-            return None
-        if self._arm_xyz is None or self._arm_from != which:
-            if not self._read_arm_coords():       # 没读过或读的是另一条臂，补读一次
-                return None
-        try:
-            c0 = calibration.solve_coords0(which, self._arm_xyz, off["du_mm"], off["dv_mm"])
-        except ValueError as exc:
-            self._log("算 coords0 失败：{}".format(exc))
-            return None
-        self.coords0[which] = c0
-        self._save_calib()
-        # coords0 已经把「相机轴心 ↔ 吸盘」的系统偏差吸收掉了；pump 补偿再叠一次
-        # 等于重复平移，会让抓取点偏掉，所以校准成功就把该臂补偿归零。
-        vx, vy = ((self.var_stack_px, self.var_stack_py) if which == "stack"
-                  else (self.var_feed_px, self.var_feed_py))
-        old = (self._num(vx, 0.0), self._num(vy, 0.0))
-        if abs(old[0]) > 1e-6 or abs(old[1]) > 1e-6:
-            vx.set("0")
-            vy.set("0")
-            self._log("  吸盘补偿由 ({:g}, {:g}) 归零：偏差已由 coords0 吸收".format(*old))
-        self._log("中心校准（{}臂）码 #{}：".format(name, off["id"]))
-        self._log("  视觉偏差 Δu={:+.1f}px Δv={:+.1f}px ≈ ({:+.2f}, {:+.2f})mm（z={:.0f}mm）"
-                  .format(off["du_px"], off["dv_px"], off["du_mm"], off["dv_mm"], off["z"]))
-        self._log("  映射：{}".format(calibration.AXIS_HINT.get(which, "")))
-        self._log("  coords0 = {}（已保存，开始分拣时作为抓取基准）"
-                  .format(calibration.fmt_coords(c0)))
-        self._log("  校验：该块目标 = {}".format(
-            calibration.fmt_coords(calibration.target_coords(which, c0, off["du_mm"], off["dv_mm"]))))
-        self._update_calib_label()
-        self.on_status("coords0 已写入：" + calibration.fmt_coords(c0))
-        return c0
-
-    def _update_calib_label(self):
-        idx = int(self._cam_index())
-        c = self.calib.get(idx)
-        if c:
-            text = "校准中心：({:.0f}, {:.0f}) px".format(c[0], c[1])
-        else:
-            text = "校准中心：画面中心（未设）"
-        off = vision.center_offset(self._marks, c, self._img_size)
-        if off:
-            text += "   #{} Δu={:+.1f}px Δv={:+.1f}px ≈ ({:+.2f}, {:+.2f})mm".format(
-                off["id"], off["du_px"], off["dv_px"], off["du_mm"], off["dv_mm"])
-        self.calib_label.configure(text=text, fg=TEXT if c else MUTED)
-
-        which = self._which_arm()
-        c0 = self.coords0.get(which)
-        if c0:
-            extra = ""
-            if self._arm_xyz is not None and self._arm_from == which:
-                extra = "   臂读数 {}".format(calibration.fmt_coords(self._arm_xyz))
-            self.coords0_label.configure(
-                text="coords0（{}臂）= {}{}".format(self._arm_name(),
-                                                   calibration.fmt_coords(c0), extra),
-                fg=TEXT)
-        else:
-            self.coords0_label.configure(
-                text="coords0（{}臂）：未校准 — 移臂到木块正上方 → 读臂坐标 → 算 coords0"
-                     .format(self._arm_name()), fg=MUTED)
 
     # ---------------------------------------------------------------- 日志
     def _log(self, text):
@@ -775,15 +378,6 @@ class SortingPanel(tk.Frame):
                     self._apply_stats(payload)
                 elif kind == "debug_ok":
                     self._debug_btn_state()
-                elif kind == "marks":
-                    self._update_calib_label()
-                elif kind == "preview_err":
-                    self._log("画面错误：" + str(payload))
-                    self._stop_preview()
-                elif kind == "preview_stop":
-                    if str(self.preview_btn["text"]) == "关画面":
-                        self.preview_btn.configure(text="开画面", bg="#EDF1F6", fg=TEXT)
-                    self.preview_info.configure(text="已停止")
         except queue.Empty:
             pass
         try:                                # 窗口已销毁时别再挂 after，否则 Tcl 报错
@@ -832,6 +426,7 @@ class SortingPanel(tk.Frame):
             return default
 
     def _collect(self):
+        self._reload_coords0()          # 校准板块可能刚改过，取最新值
         return flow_mod.SortingConfig(
             feed_port=self.port_vars["feed"].get().strip(),
             stack_port=self.port_vars["stack"].get().strip(),
@@ -852,7 +447,7 @@ class SortingPanel(tk.Frame):
             stack_y_shift=10.0,
             home_on_start=bool(self.var_home.get()),
             dry_run=bool(self.var_dry.get()),
-            preview=False)          # 画面已内嵌，不再弹 cv2 窗口
+            preview=False)          # 不弹 cv2 窗口（画面在「相机校准」板块）
 
     # ---------------------------------------------------------------- 启停
     def start(self):
@@ -860,26 +455,29 @@ class SortingPanel(tk.Frame):
             self._log("分拣已在运行，先停止再重新开始")
             return
         self._release_manual()          # 手动连接占用的串口先放开
-        if self._preview_thread is not None and self._preview_thread.is_alive():
-            self._stop_preview()        # 相机要被流程独占，先关画面
-            self._log("分拣运行需独占相机，已关闭实时画面")
         cfg = self._collect()
         err = cfg.validate()
         if err:
             self._log("无法开始：" + err)
             self.on_status("分拣未开始：" + err)
             return
+        self._log(self.calib_summary())
         missing = [name for key, name in (("feed", "拆垛"), ("stack", "码垛"))
                    if not getattr(cfg, key + "_coords0", ())]
         if missing and not cfg.dry_run:
             self._log("提示：{}臂未做中心校准，抓取点仍用原版示教值；"
-                      "换过工位请先「读臂坐标 → 算 coords0」".format("、".join(missing)))
+                      "换过工位请到「相机校准」板块重算 coords0".format("、".join(missing)))
         self.flow = flow_mod.SortingFlow(cfg, log=self._log, stats=self._stats)
         if not self.flow.start():
             self._log("流程启动失败，检查参数与设备")
             return
         self.progress.configure(maximum=max(1, cfg.target_blocks))
         self.progress["value"] = 0
+        self.started_at = time.time()   # 用时从开跑算起
+        self.elapsed_s = 0.0
+        self.stat_hint.configure(text="目标 {} 块{}".format(
+            cfg.target_blocks, " · 演练" if cfg.dry_run else ""))
+        self.stat_base.configure(text=self.calib_summary())
         self.start_btn.configure(state="disabled", bg="#E5E7EB",
                                 disabledforeground="#9CA3AF")
         self.stop_btn.configure(state="normal", bg="#DC2626")
@@ -911,6 +509,16 @@ class SortingPanel(tk.Frame):
             placed, total, fed, data.get("errors", 0)))
         state = data.get("state", "")
         self.step_label.configure(text="当前：" + (state or "待机"))
+
+        # 统计卡：已码放 / 已上料 / 异常 / 用时
+        if self.started_at is not None:
+            self.elapsed_s = time.time() - self.started_at
+        self.stat_labels["placed"].configure(text="{}/{}".format(placed, total))
+        self.stat_labels["fed"].configure(text=str(fed))
+        self.stat_labels["errors"].configure(text=str(data.get("errors", 0)))
+        self.stat_labels["elapsed"].configure(
+            text="{:02d}:{:02d}".format(int(self.elapsed_s) // 60, int(self.elapsed_s) % 60))
+
         if data.get("running"):
             self.start_btn.configure(state="disabled", bg="#E5E7EB",
                                     disabledforeground="#9CA3AF")
@@ -921,9 +529,15 @@ class SortingPanel(tk.Frame):
         self.stop_btn.configure(state="disabled", bg="#E5E7EB")
         self._set_manual_enabled(True)
         if state == "已完成":
+            self.started_at = None
+            self.stat_hint.configure(text="完成 {} 块，用时 {}".format(
+                placed, self.stat_labels["elapsed"]["text"]))
             self._set_badge("已完成", OK_BG, OK_FG, "● 已完成")
             self.on_status("分拣完成，共码放 {} 块".format(placed))
         elif state in ("异常停止", "已停止"):
+            self.started_at = None
+            self.stat_hint.configure(text="{}，已码放 {}".format(
+                state, placed))
             self._set_badge(state, BAD_BG, BAD_FG, "● " + state)
             self.on_status("分拣{}".format(state))
 
@@ -933,10 +547,8 @@ class SortingPanel(tk.Frame):
     # ---------------------------------------------------------------- 手动调试
     def _set_manual_enabled(self, enabled):
         state = "normal" if enabled else "disabled"
-        for btn in (self.btn_belt_on, self.btn_belt_off, self.btn_detect, self.btn_dbg,
-                    self.preview_btn):
+        for btn in (self.btn_belt_on, self.btn_belt_off, self.btn_detect, self.btn_dbg):
             btn.configure(state=state)
-        self.cam_src_box.configure(state="readonly" if enabled else "disabled")
         if not enabled:
             self.btn_home.configure(state="disabled")
             self.btn_pump.configure(state="disabled")
@@ -1101,12 +713,6 @@ class SortingPanel(tk.Frame):
     def close(self):
         self._closing = True
         try:
-            self.preview_evt.set()                    # 先停取图线程，别让相机占着
-            if self._preview_thread is not None and self._preview_thread.is_alive():
-                self._preview_thread.join(0.8)
-        except Exception:
-            pass
-        try:
             if self.flow is not None:
                 self.flow.stop(wait=3.0)
         except Exception:
@@ -1144,42 +750,36 @@ def panel_selftest():
     assert cfg.dry_run and cfg.validate() is None, "演练参数校验失败"
     assert cfg.feed_pump_x == -20.0 and cfg.stack_cam == 1, "默认补偿/相机号错误"
 
-    # 中心校准：视觉偏移 + 臂绝对坐标 → coords0，且往返能还原臂读数
+    # 抓取基准：coords0 由「相机校准」板块写盘，本板块只读
     import tempfile
     tmpdir = tempfile.mkdtemp(prefix="mcb_calib_")
-    panel._calib_path = lambda: os.path.join(tmpdir, "calib.json")
-    panel._img_size = (1280, 720)
-    panel.cam_src_var.set("拆垛相机")
-    panel.calib = {2: [640.0, 360.0]}
-    panel._marks = [[3, 700.0, 400.0, 0.0, 0.0, 300.0, None]]
-    panel._arm_xyz = [210.0, 40.0, 60.0, 5.0]
-    panel._arm_from = "feed"
-    c0 = panel._calib_solve_coords0()
-    assert c0 is not None, "coords0 计算失败（画面有码、有臂读数时应成功）"
-    off = vision.center_offset(panel._marks, panel.calib[2], panel._img_size)
-    back = calibration.target_coords("feed", c0, off["du_mm"], off["dv_mm"])
-    assert back[:2] == [210.0, 40.0], "coords0 往返不一致: {}".format(back)
-    cfg = panel._collect()
-    assert tuple(cfg.feed_coords0) == tuple(c0), "coords0 未写入流程参数"
-    assert cfg.stack_coords0 == (), "未校准的码垛臂不应有 coords0"
-    # 清掉临时校准文件，别污染真机配置
-    for name in os.listdir(tmpdir):
-        try:
-            os.remove(os.path.join(tmpdir, name))
-        except OSError:
-            pass
+    old_path = calib_store.path
+    calib_store.path = lambda: os.path.join(tmpdir, "calib.json")
     try:
-        os.rmdir(tmpdir)
-    except OSError:
-        pass
-    panel.calib, panel.coords0 = {}, {}
-    panel._arm_xyz = None
+        assert calib_store.save({2: [640.0, 360.0]},
+                                {"feed": [210.0, 40.0, 60.0, 5.0]}) is None, "写校准文件失败"
+        cfg = panel._collect()
+        assert tuple(cfg.feed_coords0) == (210.0, 40.0, 60.0, 5.0), \
+            "coords0 未读入流程参数: {}".format(cfg.feed_coords0)
+        assert cfg.stack_coords0 == (), "未校准的码垛臂不应有 coords0"
+        assert "拆垛臂 (210.00" in panel.calib_summary(), \
+            "基准摘要不正确: {}".format(panel.calib_summary())
+        # 分拣板块不该再持有任何相机画面控件（已搬到「相机校准」板块）
+        assert not hasattr(panel, "canvas") and not hasattr(panel, "preview_btn"), \
+            "分拣板块不应再有相机画面"
+    finally:
+        calib_store.path = old_path
+        import shutil
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    panel.coords0 = {}
 
     # 日志写入
     panel._append("自检日志")
     assert "自检日志" in panel.log_text.get("1.0", "end")
 
     panel.close()
+    time.sleep(0.2)          # 让 _poll 走完最后一次并自行退出，销毁后不留 after
+    root.update()
     root.destroy()
     return True
 

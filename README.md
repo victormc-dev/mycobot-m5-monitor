@@ -1,6 +1,6 @@
 # myCobot M5 Monitor
 
-**myCobot 280 / 320 M5 六轴关节监控 + ultraArm P340 四轴码垛臂监控 + 传送带分拣**。一套界面、一套代码，支持 **280 M5（默认）**、**320 M5**、**ultraArm P340** 三个型号；界面左列「机械臂型号」选择卡可随时切换。工具栏「板块」下拉另有**传送带分拣**（双 ultraArm + 传送带 + 双 ArUco 相机），见第三节。
+**myCobot 280 / 320 M5 六轴关节监控 + ultraArm P340 四轴码垛臂监控 + 传送带分拣**。一套界面、一套代码，支持 **280 M5（默认）**、**320 M5**、**ultraArm P340** 三个型号；界面左列「机械臂型号」选择卡可随时切换。工具栏「板块」下拉另有**传送带分拣**（双 ultraArm + 传送带 + 双 ArUco 相机）与**相机校准**（视觉偏移 → coords0），见第三、四节。
 
 > 仓库已由 `mycobot-280-m5-monitor` 更名为 **[mycobot-m5-monitor](https://github.com/victormc-dev/mycobot-m5-monitor)**。GitHub 自动重定向旧链接；已有本地克隆可执行
 > `git remote set-url origin https://github.com/victormc-dev/mycobot-m5-monitor.git`
@@ -112,8 +112,8 @@ Windows 下把 `python` 换成 `.\.venv\Scripts\python.exe`；一键建环境仍
 
 工具栏最左侧的「板块」下拉里新增第二个板块：**传送带分拣**（整合官方 ultraArm 分拣套装，
 原版留档在 `reference/P340Sorting_Completed/`）。板块切换与串口 / 波特率 / 采样同在一行，
-不再单占一条顶栏；两个板块共用一个主区，切换不销毁对方状态——分拣跑到一半切回监控看读数，
-回来作业还在跑。分拣板块下工具栏的监控串口控件变灰，右上按钮变成「回到监控板块」。
+不再单占一条顶栏；三个板块共用一个主区，切换不销毁对方状态——分拣跑到一半切回监控看读数，
+回来作业还在跑。分拣 / 校准板块下工具栏的监控串口控件变灰，右上按钮变成「回到监控板块」。
 
 ```powershell
 .\.venv\Scripts\python.exe joint_monitor.py --board sorting   # 直接进分拣板块
@@ -121,14 +121,11 @@ Windows 下把 `python` 换成 `.\.venv\Scripts\python.exe`；一键建环境仍
 ```
 
 三列：**左**设备与参数（3 串口 / 2 相机 / 吸盘补偿 / 速度 / 目标块数）、
-**中**启停 + **相机实时画面（含中心校准）** + 3 行滚动日志、**右**手动调试
-（传送带开关 / 两臂回零 / 吸泵 / 单帧识别）。相机画面直接嵌在界面里：绿十字=画面中心，
-黄十字=校准中心，红点=识别到的码，底部实时显示偏差像素/毫米。
+**中**启停 + 10 行滚动日志 + 本次作业统计（已码放 / 已上料 / 异常 / 用时）、**右**手动调试
+（传送带开关 / 两臂回零 / 吸泵 / 单帧识别）。
 
-**中心坐标校准（coords0）**：木块任意摆放 → 开画面看它的相对偏移 → 手动把臂移到木块
-正上方 → 「读臂坐标」（M114）+「算 coords0」，得到「画面中心对应的臂绝对坐标」。之后
-每块的目标点 = `coords0 + 视觉偏移`，换工位不必再逐点示教抓取基准；没校准的臂回落原版
-示教值。细节见 `README_SORTING.md` 第五节。
+**本板块不放相机画面**：看图与做中心校准都在「相机校准」板块，那里画面更大、不和作业抢相机；
+抓取基准 `coords0` 由校准板块写盘、分拣主板每次「开始分拣」前重读，改完切回来直接生效。
 
 | 要点 | 说明 |
 |---|---|
@@ -136,13 +133,39 @@ Windows 下把 `python` 换成 `.\.venv\Scripts\python.exe`；一键建环境仍
 | 依赖 | 视觉需 `opencv-python` + `numpy`（**可选安装**，缺了只是分拣不可用，监控照常启动） |
 | 停止 | 当前动作收尾后生效，`finally` 兜底关泵 + 停带，不留「人走了带还在转」 |
 | 演练 | 勾「演练模式」不发任何串口指令，空跑全流程核对参数 |
-| 标定 | 抓取基准点用界面算出的 `coords0`（一次校准）；过渡点、放置点、托盘槽位仍是原版示教值，换工位要核对；详见 `README_SORTING.md` |
+| 标定 | 抓取基准点用「相机校准」板块算出的 `coords0`（一次校准）；过渡点、放置点、托盘槽位仍是原版示教值，换工位要核对；详见 `README_SORTING.md` |
 
 相比原版 demo 修掉的坑：`Serial.write(list)` 在 pyserial 3.x 会抛 `TypeError`
 （表现为**一条指令都发不出去**）、`ua.sync()` 无应答时永久卡死线程、没有停止按钮、
-`cv.imshow` 阻塞取图、`pose` 为 `None` 时直接 IndexError。细节见 `README_SORTING.md` 第四节。
+`cv.imshow` 阻塞取图、`pose` 为 `None` 时直接 IndexError。细节见 `README_SORTING.md` 第五节。
 
-## 四、文件与文档
+## 四、相机校准板块
+
+工具栏「板块」下拉第三个值 **相机校准**（`calib_panel.py`），专做「视觉偏移 → 臂绝对坐标」
+的换算，不再和分拣板块挤一个画面：
+
+```powershell
+.\.venv\Scripts\python.exe joint_monitor.py --board calib     # 直接进校准板块
+.\.venv\Scripts\python.exe joint_monitor.py --calib-test      # 无设备自检
+```
+
+三列：**左**设备与相机（臂串口 / 两个相机序号 / 标定前提，贴底显示）、
+**中**相机实时画面 + 读数两行 + 四个按钮（读臂坐标 / 算 coords0 / 设为中心 / 清除）+ 5 行日志、
+**右**校准结果 / 操作步骤 / 轴映射。
+
+**校准步骤**：木块任意摆放 → 点「开画面」看绿十字（画面中心）与红点（码）的偏差 →
+手动把吸盘压到木块正上方 → 「读臂坐标」读 M114 绝对坐标 → 「算 coords0」：
+`coords0 = 臂坐标 − 视觉偏移`，结果自动写盘（`~/.mycobot/sorting_calib.json`，
+v2 格式 `{version, centers, coords0}`）。画面里点空白处可把该点设为中心（人工修正光轴），
+「清除」回到原版示教值。
+
+| 要点 | 说明 |
+|---|---|
+| 前提 | 两臂先 `G28` 回零；第 4 轴在手抓姿态、yaw 一起记进 coords0；吸盘压住木块时读数最准 |
+| 轴映射 | 拆垛 `X=X0+Δv, Y=Y0−Δu`；码垛 `X=X0+Δu, Y=Y0+Δv`（与动作代码一致，`p340_sorting/calibration.py`） |
+| 生效 | 写盘后分拣板块下次「开始分拣」自动重读，不用重启程序 |
+
+## 五、文件与文档
 
 | 文件 | 说明 |
 |---|---|
@@ -150,8 +173,9 @@ Windows 下把 `python` 换成 `.\.venv\Scripts\python.exe`；一键建环境仍
 | `robot_profiles.py` | **型号真源**：三型号规格、驱动工厂、关节限位、读数接口、几何缩放、文案 |
 | `p340_view.py` | **P340 四轴面板**：角度条拖动发指令、回零门禁、吸泵 / 阻尼锁定开关、操作记录撤销重做、趋势 / 坐标 / 3D 姿态、3-4 轴切换 |
 | `p340_motion.py` | **P340 运动层**：回零门禁、相对增量规划、限位裁剪、软件角度模型、吸泵 / 锁轴指令封装、纯逻辑自检 |
-| `sorting_panel.py` | **传送带分拣板块界面**：三列配置 / **内嵌相机画面 + coords0 中心校准** / 日志 / 手动调试、演练模式、单帧识别 |
-| `p340_sorting/` | **分拣逻辑包**：`protocol.py` 传送带帧协议、`vision.py` ArUco + 画面叠加 + 中心偏差、`calibration.py` 中心校准 → coords0、`arms.py` 两臂动作、`flow.py` 流程状态机 |
+| `sorting_panel.py` | **传送带分拣板块界面**：三列配置 / 勾选启停 / 10 行日志 / 本次作业统计 / 手动调试、演练模式、单帧识别（不含相机画面） |
+| `calib_panel.py` | **相机校准板块界面**：内嵌实时画面 + 码叠加 + 读臂坐标 / 算 coords0 / 设为中心 / 清除、coords0 结果与轴映射说明 |
+| `p340_sorting/` | **分拣逻辑包**：`protocol.py` 传送带帧协议、`vision.py` ArUco + 画面叠加 + 中心偏差、`calibration.py` 中心校准 → coords0、`calib_store.py` 校准落盘、`arms.py` 两臂动作、`flow.py` 流程状态机 |
 | `check_env.py` | 依赖检查、串口扫描、可选联机只读测试（按型号选读数接口） |
 | `start_monitor.command` | **macOS 一键启动器**：双击启用 / `--model` / `--setup` / `--check` / `--dry-run` |
 | `examples/01~03` | 六轴示例：LED / 读角度 / 回零摆动（仅 280/320） |
@@ -161,7 +185,7 @@ Windows 下把 `python` 换成 `.\.venv\Scripts\python.exe`；一键建环境仍
 | `reference/P340Sorting_Completed/` | **分拣套装原版源码留档**（含 demo、相机、两臂类与测试工具），只作标定与行为对照 |
 | `vendor/` | 离线依赖（含 `mycobot320.py` 与 `ultraArmP340.py`） |
 
-## 五、版本
+## 六、版本
 
 | 版本 | 内容 |
 |---|---|

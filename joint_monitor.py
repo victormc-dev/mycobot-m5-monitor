@@ -537,11 +537,13 @@ class MonitorApp(tk.Tk):
         self.profile = profiles.get_profile(model)
         self.model_var = tk.StringVar(value=self.profile.key)   # 选择卡 / 状态栏下拉共用
         self.p340_view = None                                   # 四轴面板，按需创建
-        self.board = "monitor"                                  # 当前板块：monitor / sorting
+        self.board = "monitor"                                  # monitor / sorting / calib
         self.board_var = tk.StringVar(value="monitor")
-        self.board_names = {"monitor": "关节监控", "sorting": "传送带分拣"}
+        self.board_names = {"monitor": "关节监控", "sorting": "传送带分拣",
+                            "calib": "相机校准"}
         self.board_label_var = tk.StringVar(value=self.board_names["monitor"])
         self.sorting_view = None                                # 传送带分拣面板，按需创建
+        self.calib_view = None                                  # 相机校准面板，按需创建
         self.title(self._window_title())
         # 初始几何按屏幕工作区自适应，且不超过设计尺寸
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
@@ -614,8 +616,8 @@ class MonitorApp(tk.Tk):
         self._build_status()
         if self.profile.key == "p340":       # 命令行直接指定 P340
             self._switch_view(self.profile)
-        if board == "sorting":               # 命令行直接进分拣板块
-            self._switch_board("sorting")
+        if board != "monitor":               # 命令行直接进指定板块
+            self._switch_board(board)
         self.bind("<Configure>", self._on_resize)
         self.scan_ports()
         self._draw_pose(self.pose_angles)          # 零位立即可见
@@ -663,15 +665,15 @@ class MonitorApp(tk.Tk):
         self.board_label_var.set(self.board_names[self.board])
 
     def _apply_board_toolbar(self):
-        """分拣板块用自己左列的串口，工具栏里的监控连接控件临时禁用避免误点。"""
-        sorting = self.board == "sorting"
+        """分拣 / 校准板块用自己的串口，工具栏里的监控连接控件临时禁用避免误点。"""
+        sorting = self.board in ("sorting", "calib")
         try:
             self.port_box.configure(state="disabled" if sorting else "readonly")
             self.refresh_btn.configure(state="disabled" if sorting else "normal")
             self.baud_box.configure(state="disabled" if sorting else "normal")
             self.interval_box.configure(state="disabled" if sorting else "readonly")
             if sorting:
-                # 分拣板块下监控未连接，按钮改成"回监控"，点了就切回去（_toggle_run 已处理）
+                # 这两个板块下监控未连接，按钮改成"回监控"，点了就切回去（_toggle_run 已处理）
                 self.run_btn.configure(text="回到监控板块", bg="#64748B", state="normal")
             elif self.running:
                 self.run_btn.configure(text="断开机械臂", bg="#DC2626", state="normal")
@@ -679,17 +681,24 @@ class MonitorApp(tk.Tk):
                 self.run_btn.configure(text="连接机械臂", bg="#2563EB", state="normal")
         except Exception:
             pass
-        self.board_hint.configure(
-            text="分拣板块：串口与相机在左列设置" if sorting else "")
+        self.board_hint.configure(text={
+            "sorting": "分拣板块：串口与相机在左列设置",
+            "calib": "校准板块：画面里点一下即可改校准中心",
+        }.get(self.board, ""))
 
     def _switch_board(self, key):
         """板块切换。只换主区内容，不重建窗口、不打断后台线程。"""
         if key == self.board:
             return
+        prev = self.board
         self.board = key
         self.board_var.set(key)
         self.board_label_var.set(self.board_names[key])
         self._apply_board_toolbar()
+        # 切走校准板块就停取图，别让相机在别的板块空转
+        if prev == "calib" and self.calib_view is not None:
+            self.calib_view.pause_preview()
+
         if key == "sorting":
             if self.sorting_view is None:
                 import sorting_panel
@@ -697,24 +706,42 @@ class MonitorApp(tk.Tk):
                     self.host_canvas, on_status=self._set_status)
             self.host_canvas.itemconfig(self._body_win, window=self.sorting_view)
             self._fit_board_height()
-            self.sorting_view.resume_preview()
             self._set_status("板块：传送带分拣（选好三个串口后点「开始分拣」）")
+        elif key == "calib":
+            if self.calib_view is None:
+                import calib_panel
+                self.calib_view = calib_panel.CalibPanel(
+                    self.host_canvas, on_status=self._set_status,
+                    busy_provider=self._sorting_busy)
+            self.host_canvas.itemconfig(self._body_win, window=self.calib_view)
+            self._fit_board_height()
+            self.calib_view.resume_preview()
+            self._set_status("板块：相机校准（木块 → 开画面 → 挪臂 → 读坐标 → 算 coords0）")
         else:
-            if self.sorting_view is not None:
-                self.sorting_view.pause_preview()    # 切走就停取图，回来再开
             self._switch_view(self.profile)
+            # 非监控板块切换前把 window 项撑成了它们的高度，回来要按画布实况重排
+            self._relayout(self.host_canvas.winfo_width(),
+                           self.host_canvas.winfo_height())
             self._set_status("板块：关节监控")
 
+    def _sorting_busy(self):
+        """分拣作业是否正在跑（校准板块据此避免抢相机 / 抢串口）。"""
+        flow = getattr(self.sorting_view, "flow", None) if self.sorting_view else None
+        return bool(flow is not None and flow.running)
+
     def _fit_board_height(self):
-        """把分拣面板铺满可视区域；窗口过矮时保留自然高度并启用滚动条，避免裁切。"""
-        if self.board != "sorting" or self.sorting_view is None:
+        """把非监控板块铺满可视区域；窗口过矮时保留自然高度并启用滚动条，避免裁切。"""
+        if self.board == "monitor":
+            return
+        panel = self.sorting_view if self.board == "sorting" else self.calib_view
+        if panel is None:
             return
         w = max(840, self.host_canvas.winfo_width())
         avail = max(360, self.host_canvas.winfo_height())
-        # 面板自然高（画面 200 + 日志 3 行 ≈ 600）；取自然高与 680 的较小值，
-        # 再矮就滚动，而不是把画面 + 日志压成一条缝、把校准行裁掉。
-        natural = max(600, min(self.sorting_view.winfo_reqheight(), 680))
-        need = max(avail, natural)
+        # 两块面板的中列都是 grid 网格（画面 / 日志带 weight），高度可伸缩：
+        # 窗口够高就铺满、不出滚动条；只有矮过 520 才保留最小可用高度并滚动，
+        # 免得日志被压成一条缝。
+        need = max(avail, 520)
         self.host_canvas.itemconfig(self._body_win, width=w, height=need)
         self.host_canvas.configure(scrollregion=(0, 0, w, need))
         show = need > avail + 2
@@ -735,7 +762,7 @@ class MonitorApp(tk.Tk):
             side="left", padx=(8, 4), pady=8)
         self.board_box = ttk.Combobox(
             bar, textvariable=self.board_label_var, width=10, state="readonly", font=FONT_UI,
-            values=[self.board_names[k] for k in ("monitor", "sorting")])
+            values=[self.board_names[k] for k in ("monitor", "sorting", "calib")])
         self.board_box.pack(side="left", padx=(0, 6))
         self.board_box.bind("<<ComboboxSelected>>", self._on_board_selected)
 
@@ -1031,15 +1058,20 @@ class MonitorApp(tk.Tk):
 
     # ---- 尺寸自适应
     def _on_host_configure(self, evt):
+        """画布尺寸变化 → 交给 _relayout 处理。"""
+        self._relayout(evt.width, evt.height)
+
+    def _relayout(self, width, height):
         """3D 演示独占纵列并铺满主区高度；窗口过矮时保持自然高度并启用滚动。
 
         高度基准：以窗口可用高度为准，body 填满可用空间，pose 填满中列，
         三列底部对齐；内容（左列）自然高度超过可用空间时出现滚动条。
+        非监控板块走 _fit_board_height，各自铺满主区。
         """
-        w = max(evt.width, 840)          # 三列 minsize 合计
-        avail = max(300, evt.height)
-        if self.board == "sorting":
-            # 分拣板块自带三列网格，按可用区域铺满，不参与六轴高度基准计算
+        w = max(width, 840)              # 三列 minsize 合计
+        avail = max(300, height)
+        if self.board != "monitor":
+            # 分拣 / 校准板块自带三列网格，按可用区域铺满，不参与六轴高度基准计算
             self._fit_board_height()
             return
         if self.profile.key == "p340" and self.p340_view is not None:
@@ -1052,7 +1084,7 @@ class MonitorApp(tk.Tk):
                 self._vsb_visible = False
             return
         # 左列内容自然高度（固定 pack 布局，稳定；动态测量兜底）
-        left_natural = max(LEFT_REQ_SHORT if (evt.height < 620) else LEFT_REQ_FULL,
+        left_natural = max(LEFT_REQ_SHORT if (height < 620) else LEFT_REQ_FULL,
                            self.left_frame.winfo_reqheight())
         # body 高度 = 可用高度与内容自然高度的较大者
         h = max(avail, left_natural, BODY_MIN_H)
@@ -1063,13 +1095,13 @@ class MonitorApp(tk.Tk):
         self.pose.configure(height=max(220, h - POSE_CHROME))
         self.host_canvas.itemconfig(self._body_win, width=w, height=h)
         self.host_canvas.configure(scrollregion=(0, 0, w, h))
-        compact = (evt.height < 620) or (self.left_frame.winfo_width() < 320)
+        compact = (height < 620) or (self.left_frame.winfo_width() < 320)
         if compact != self._tip_compact:
             self._tip_compact = compact
             self.tip_label.configure(
                 text=(self.profile.tip_short or TIP_SHORT) if compact
                 else (self.profile.tip_full or TIP_FULL))
-        show = h > evt.height + 2
+        show = h > height + 2
         if show != self._vsb_visible:
             if show:
                 self.vsb.pack(side="right", fill="y", before=self.host_canvas)
@@ -2206,6 +2238,8 @@ class MonitorApp(tk.Tk):
             self.p340_view.close()
         if self.sorting_view is not None:
             self.sorting_view.close()      # 停分拣线程 + 关泵停带
+        if self.calib_view is not None:
+            self.calib_view.close()        # 停画面线程，放开相机
         if self.reader is not None:
             self.reader.join(timeout=2.0)
         self.destroy()
@@ -2462,8 +2496,11 @@ def main():
                     help="创建窗口验证 P340 回零门禁与拖动发指令后退出")
     ap.add_argument("--sorting-test", action="store_true",
                     help="无设备验证传送带分拣板块（协议/排序/流程/界面）后退出")
-    ap.add_argument("--board", default="monitor", choices=("monitor", "sorting"),
-                    help="启动时直接进入的板块：monitor 关节监控 / sorting 传送带分拣")
+    ap.add_argument("--calib-test", action="store_true",
+                    help="创建窗口验证相机校准板块（画面路径 / coords0 计算）后退出")
+    ap.add_argument("--board", default="monitor", choices=("monitor", "sorting", "calib"),
+                    help="启动时直接进入的板块：monitor 关节监控 / sorting 传送带分拣 / "
+                         "calib 相机校准")
     args = ap.parse_args()
     if args.selftest:
         selftest()
@@ -2478,10 +2515,18 @@ def main():
         return 0
     if args.sorting_test:
         import sorting_panel
-        from p340_sorting import sorting_selftest
+        from p340_sorting import calib_store, sorting_selftest
+        assert calib_store.calib_store_selftest(), "校准存储自检失败"
         assert sorting_selftest(), "分拣逻辑自检失败"
         assert sorting_panel.panel_selftest(), "分拣面板自检失败"
         print("SORTING_SELFTEST_OK")
+        return 0
+    if args.calib_test:
+        import calib_panel
+        from p340_sorting import calib_store
+        assert calib_store.calib_store_selftest(), "校准存储自检失败"
+        assert calib_panel.panel_selftest(), "校准面板自检失败"
+        print("CALIB_PANEL_SELFTEST_OK")
         return 0
     app = MonitorApp(model=args.model, board=args.board)
     app.mainloop()
