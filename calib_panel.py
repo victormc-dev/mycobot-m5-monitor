@@ -37,6 +37,7 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
+from p340_sorting import arms as arms_mod
 from p340_sorting import calib_store, calibration, vision
 
 try:                                    # 画面依赖 Pillow；缺了只关画面，不拖垮板块
@@ -90,6 +91,18 @@ class CalibPanel(tk.Frame):
         self._fps = 0.0
         self.ui_q = queue.Queue()
 
+        # 臂点动（JOG）：常驻一条串口，滑块拖动 = 坐标增量下发
+        self.jog = None                 # arms.UltraArmBase 实例，None = 未连接
+        self.jog_which = None           # 连的是哪条臂（feed / stack）
+        self._jog_sync = False          # 程序回写滑块时置位，避免自触发运动
+        self._jog_cond = threading.Condition()
+        self._jog_target = None         # 待执行的最新目标（只保留最后一帧）
+        self._jog_thread = None
+        self._jog_stop = False
+        self._jog_xyzr = None           # 最近一次读到的坐标
+        self._jog_hinted = False        # 「先连接」提示只说一次
+        self._jog_homing = False        # G28 期间冻结滑块，避免两路指令抢串口
+
         self._build()
         self._refresh_labels()          # 带出上次保存的校准中心 / coords0
         self.after(120, self._poll)
@@ -112,7 +125,7 @@ class CalibPanel(tk.Frame):
 
         body = tk.Frame(self, bg=BG)
         body.pack(fill="both", expand=True, padx=10, pady=(0, 10))
-        body.grid_columnconfigure(0, weight=0, minsize=236)
+        body.grid_columnconfigure(0, weight=0, minsize=268)
         body.grid_columnconfigure(1, weight=1, minsize=430)
         body.grid_columnconfigure(2, weight=0, minsize=246)
         body.grid_rowconfigure(0, weight=1)
@@ -136,7 +149,7 @@ class CalibPanel(tk.Frame):
     def _build_device(self, box):
         tk.Label(box, text="设备与相机", bg=CARD, fg=TEXT, font=FONT_UI_B).pack(
             anchor="w", padx=12, pady=(10, 2))
-        tk.Label(box, text="标定只读串口，不发运动指令", bg=CARD, fg=MUTED,
+        tk.Label(box, text="可读坐标、可点动，不改分拣参数", bg=CARD, fg=MUTED,
                  font=FONT_TINY).pack(anchor="w", padx=12, pady=(0, 6))
 
         row = tk.Frame(box, bg=CARD)
@@ -167,17 +180,68 @@ class CalibPanel(tk.Frame):
         self._spin_row(box, "拆垛相机", self.var_feed_cam)
         self._spin_row(box, "码垛相机", self.var_stack_cam)
 
-        foot = tk.Frame(box, bg=CARD)
-        foot.pack(side="bottom", fill="x", pady=(6, 10))
-        tk.Frame(foot, bg=GRID, height=1).pack(fill="x", padx=12, pady=(0, 5))
-        tk.Label(foot, text="标定前提", bg=CARD, fg=TEXT, font=FONT_SMALL).pack(
-            anchor="w", padx=12)
-        for text in ("· 两臂已 G28 回零，否则读到的是残值",
-                     "· 第 4 轴停在抓取姿态，yaw 会一起记进 coords0",
-                     "· 吸盘贴住码面时读数最准",
-                     "· 换相机 / 改分辨率 / 动支架 → 重标内参"):
-            tk.Label(foot, text=text, bg=CARD, fg=MUTED, font=FONT_TINY, justify="left",
-                     wraplength=210, anchor="w").pack(anchor="w", padx=12)
+        self._build_jog(box)
+
+    def _build_jog(self, box):
+        """臂点动：滑块直接下发绝对坐标，不用手推 / 不用回分拣板块。"""
+        tk.Frame(box, bg=GRID, height=1).pack(fill="x", padx=12, pady=(6, 4))
+        head = tk.Frame(box, bg=CARD)
+        head.pack(fill="x", padx=12)
+        tk.Label(head, text="臂点动（JOG）", bg=CARD, fg=TEXT, font=FONT_UI_B).pack(side="left")
+        self.jog_badge = tk.Label(head, text="● 未连接", bg="#F1F5F9", fg=MUTED,
+                                  font=FONT_TINY, padx=5, pady=1)
+        self.jog_badge.pack(side="right")
+
+        line = tk.Frame(box, bg=CARD)
+        line.pack(fill="x", padx=12, pady=1)
+        self.jog_btn = tk.Button(line, text="连接臂", command=self._toggle_jog,
+                                 font=FONT_TINY, bg="#EDF1F6", fg=TEXT, relief="flat",
+                                 padx=8, pady=2)
+        self.jog_btn.pack(side="left")
+        self.jog_read_btn = tk.Button(line, text="回读", command=self._jog_read,
+                                      font=FONT_TINY, bg="#EDF1F6", fg=TEXT, relief="flat",
+                                      padx=8, pady=2, state="disabled")
+        self.jog_read_btn.pack(side="left", padx=4)
+        self.jog_home_btn = tk.Button(line, text="G28 回零", command=self._jog_home,
+                                      font=FONT_TINY, bg="#EDF1F6", fg=TEXT, relief="flat",
+                                      padx=8, pady=2, state="disabled")
+        self.jog_home_btn.pack(side="left")
+
+        srow = tk.Frame(box, bg=CARD)
+        srow.pack(fill="x", padx=12, pady=(3, 2))
+        tk.Label(srow, text="点动速度", bg=CARD, fg=MUTED, font=FONT_TINY).pack(side="left")
+        self.var_jog_speed = tk.StringVar(value="35")
+        self._jog_speed_val = 35
+        self.var_jog_speed.trace_add("write", lambda *_: self._jog_capture_speed())
+        tk.Spinbox(srow, from_=5, to=100, increment=5, textvariable=self.var_jog_speed,
+                   width=4, font=FONT_TINY, relief="flat", bg="#F3F5F8").pack(
+            side="left", padx=4)
+        tk.Label(srow, text="5~100", bg=CARD, fg=MUTED, font=FONT_TINY).pack(side="left")
+
+        self.jog_scales, self.jog_val_labels, self.jog_vars = {}, {}, {}
+        for key, label, lo, hi in (("x", "X", -90.0, 260.0), ("y", "Y", -300.0, 300.0),
+                                   ("z", "Z", -20.0, 170.0), ("r", "R", -180.0, 180.0)):
+            row = tk.Frame(box, bg=CARD)
+            row.pack(fill="x", padx=(10, 10), pady=0)
+            tk.Label(row, text=label, bg=CARD, fg=MUTED, font=FONT_TINY, width=2,
+                     anchor="w").pack(side="left")
+            val = tk.Label(row, text="--", bg=CARD, fg=TEXT, font=FONT_MONO, width=6,
+                           anchor="e")
+            val.pack(side="right")
+            var = tk.DoubleVar(value=lo)
+            sc = ttk.Scale(row, variable=var, from_=lo, to=hi, orient="horizontal",
+                           length=150,
+                           command=lambda v, k=key: self._on_jog_slide(k, v))
+            sc.state(["disabled"])
+            sc.pack(side="left", padx=4)
+            self.jog_scales[key] = sc
+            self.jog_val_labels[key] = val
+            self.jog_vars[key] = var
+
+        self.jog_live_label = tk.Label(box, text="未连接（连上后拖滑块点动）", bg=CARD,
+                                       fg=MUTED, font=FONT_TINY, anchor="w",
+                                       justify="left", wraplength=238)
+        self.jog_live_label.pack(fill="x", padx=12, pady=(3, 0))
 
     def _spin_row(self, box, label, var):
         line = tk.Frame(box, bg=CARD)
@@ -292,23 +356,28 @@ class CalibPanel(tk.Frame):
         tk.Label(box, text="操作步骤", bg=CARD, fg=TEXT, font=FONT_SMALL).pack(
             anchor="w", padx=12)
         for i, text in enumerate((
-                "把一块贴码木块放进视野，别叠压",
-                "开画面，看画面里的绿十字与码中心",
-                "手动挪臂，让吸盘压在该码面中心",
-                "读臂坐标（M114 绝对坐标）",
-                "算 coords0，自动写盘并覆盖该臂",
+                "贴码木块摆进视野，开画面看绿十字与码心",
+                "用左列滑块点动，让吸盘压住码面中心",
+                "读臂坐标 → 算 coords0（自动写盘）",
                 "回分拣板块开始作业"), 1):
             tk.Label(box, text="{}. {}".format(i, text), bg=CARD, fg=MUTED, font=FONT_TINY,
-                     justify="left", wraplength=216, anchor="w").pack(anchor="w", padx=12)
+                     justify="left", wraplength=222, anchor="w").pack(anchor="w", padx=12)
 
-        tk.Frame(box, bg=GRID, height=1).pack(fill="x", padx=12, pady=6)
+        tk.Frame(box, bg=GRID, height=1).pack(fill="x", padx=12, pady=5)
+        tk.Label(box, text="标定前提", bg=CARD, fg=TEXT, font=FONT_SMALL).pack(
+            anchor="w", padx=12)
+        for text in ("· 两臂先 G28；第 4 轴停在抓取姿态（yaw 一起记）",
+                     "· 吸盘贴住码面时读数最准",
+                     "· 换相机 / 改分辨率 / 动支架 → 重标内参"):
+            tk.Label(box, text=text, bg=CARD, fg=MUTED, font=FONT_TINY, justify="left",
+                     wraplength=222, anchor="w").pack(anchor="w", padx=12)
+
+        tk.Frame(box, bg=GRID, height=1).pack(fill="x", padx=12, pady=5)
         tk.Label(box, text="轴映射（与动作代码一致）", bg=CARD, fg=TEXT,
                  font=FONT_SMALL).pack(anchor="w", padx=12)
-        tk.Label(box, text="拆垛  X = X0 + Δv，Y = Y0 − Δu\n"
-                           "码垛  X = X0 + Δu，Y = Y0 + Δv\n"
-                           "Z / yaw 取自 coords0 本身",
+        tk.Label(box, text="拆垛  X=X0+Δv，Y=Y0−Δu\n码垛  X=X0+Δu，Y=Y0+Δv",
                  bg=CARD, fg=MUTED, font=FONT_TINY, justify="left").pack(
-            anchor="w", padx=12, pady=(0, 10))
+            anchor="w", padx=12, pady=(0, 8))
 
     # ---------------------------------------------------------------- 存储
     def _calib_path(self):
@@ -358,6 +427,9 @@ class CalibPanel(tk.Frame):
 
     # ---------------------------------------------------------------- 画面
     def _on_preview_src(self, _evt=None):
+        if self.jog is not None and self.jog_which != self._which_arm():
+            self._log("换了臂，已断开原臂点动连接")
+            self._disconnect_jog()
         if self._preview_thread is not None and self._preview_thread.is_alive():
             self._stop_preview()
             self.after(300, self._start_preview)      # 换相机 = 重开一次
@@ -399,11 +471,16 @@ class CalibPanel(tk.Frame):
         self.on_status("相机画面：相机 {}".format(idx))
 
     def pause_preview(self):
-        """切到别的板块时暂停取图（省 CPU、放相机），切回来自动恢复。"""
+        """切到别的板块时暂停取图（省 CPU、放相机），切回来自动恢复。
+
+        同时断开臂点动：分拣板块要用同一条串口，不能一直攥在手里。
+        """
         alive = self._preview_thread is not None and self._preview_thread.is_alive()
         self._preview_was_on = alive
         if alive:
             self._stop_preview()
+        if self.jog is not None:
+            self._disconnect_jog()
 
     def resume_preview(self):
         if self._preview_was_on:
@@ -544,17 +621,221 @@ class CalibPanel(tk.Frame):
         self._refresh_labels()
         self._redraw_frame(force=True)
 
+    # ---------------------------------------------------------------- 臂点动
+    def _jog_capture_speed(self):
+        """把速度从 Tk 变量抄成普通数值：工作线程不能碰 Tk 控件。"""
+        try:
+            self._jog_speed_val = max(5, min(100, int(float(str(self.var_jog_speed.get())))))
+        except (TypeError, ValueError):
+            pass
+
+    def _jog_speed(self):
+        return max(5, min(100, int(self._jog_speed_val)))
+
+    def _jog_set_enabled(self, on):
+        """只管滑块与「回读 / G28」的可用性；「连接臂」按钮文字由连接状态决定。"""
+        for sc in self.jog_scales.values():
+            sc.state(["!disabled"] if on else ["disabled"])
+        self.jog_read_btn.configure(state="normal" if on else "disabled")
+        self.jog_home_btn.configure(state="normal" if on else "disabled")
+
+    def _toggle_jog(self):
+        if self.jog is not None:
+            self._disconnect_jog()
+        else:
+            self._connect_jog()
+
+    def _connect_jog(self):
+        """常驻打开一条臂串口，供滑块点动；读不到 M114 就拒绝连接（怕盲动撞机）。"""
+        if self.busy_provider():
+            self._log("分拣作业运行中，先停止作业再连臂点动")
+            return
+        name = self._arm_name()
+        port = self._arm_port()
+        if not port:
+            self._log("先在左列选{}臂串口，再连接".format(name))
+            return
+        arm = arms_mod.UltraArmBase(port, speed=self._jog_speed(), log=self._log)
+        self._log("连接{}臂 {}（点动速度 {}）…".format(name, port, self._jog_speed()))
+        try:
+            arm.connect()
+        except Exception as exc:
+            self._log("连接失败：{}: {}".format(type(exc).__name__, exc))
+            return
+        coords = self._read_live_coords(arm)
+        if not coords:
+            arm.close()
+            self._log("读不到 M114：先 G28 回零、确认串口与波特率 115200，再连点动")
+            return
+        self.jog, self.jog_which = arm, self._which_arm()
+        self._jog_hinted = False
+        self._jog_stop = False
+        with self._jog_cond:
+            self._jog_target = None
+        self._jog_thread = threading.Thread(target=self._jog_loop, daemon=True)
+        self._jog_thread.start()
+        self._sync_jog_sliders(coords)
+        self._jog_set_enabled(True)
+        self.jog_btn.configure(text="断开臂")
+        self.jog_badge.configure(text="● {}臂已连接".format(name), bg=OK_BG, fg=OK_FG)
+        self._log("{}臂可点动：拖滑块发绝对坐标，R 为第 4 轴姿态角".format(name))
+        self.on_status("{}臂点动已连接".format(name))
+
+    def _disconnect_jog(self):
+        arm, self.jog = self.jog, None
+        self.jog_which = None
+        with self._jog_cond:
+            self._jog_stop = True
+            self._jog_target = None
+            self._jog_cond.notify_all()
+        if self._jog_thread is not None:
+            try:
+                self._jog_thread.join(1.0)
+            except Exception:
+                pass
+        self._jog_thread = None
+        if arm is not None:
+            try:
+                arm.close()
+            except Exception:
+                pass
+        self._jog_set_enabled(False)
+        self.jog_btn.configure(text="连接臂")
+        self.jog_badge.configure(text="● 未连接", bg="#F1F5F9", fg=MUTED)
+        self.jog_live_label.configure(text="未连接（连上后拖滑块点动）")
+        self._log("臂点动已断开，串口释放")
+
+    def _read_live_coords(self, arm, quiet=False):
+        """读 M114 并把结果丢回主线程刷新（Tk 控件只能主线程改）。"""
+        try:
+            import p340_motion
+            coords = p340_motion.read_coords(arm.robot, timeout=1.2)
+        except Exception as exc:
+            if not quiet:
+                self._log("读坐标失败：{}: {}".format(type(exc).__name__, exc))
+            return None
+        if not coords or len(coords) < 3:
+            if not quiet:
+                self._log("读坐标无应答（是否已 G28 回零？）")
+            return None
+        vals = [round(float(v), 2) for v in coords[:4]]
+        while len(vals) < 4:
+            vals.append(0.0)
+        self._jog_xyzr = vals
+        self.ui_q.put(("jog_coords", vals))
+        return vals
+
+    def _apply_jog_coords(self, vals):
+        self.jog_live_label.configure(
+            text="当前 X={:.1f}  Y={:.1f}  Z={:.1f}  R={:.1f}".format(*vals))
+        # 用户还在拖 / 队列里还有目标时不回写滑块，免得跟手抢位置
+        with self._jog_cond:
+            pending = self._jog_target is not None
+        if self.jog is not None and not pending:
+            self._sync_jog_sliders(vals)
+
+    def _sync_jog_sliders(self, vals):
+        self._jog_sync = True
+        try:
+            for key, v in zip(("x", "y", "z", "r"), vals):
+                self.jog_vars[key].set(round(float(v) * 2) / 2)
+                self.jog_val_labels[key].configure(text="{:.1f}".format(float(v)))
+        finally:
+            self._jog_sync = False
+
+    def _on_jog_slide(self, key, raw):
+        if self._jog_sync:
+            return
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return
+        self.jog_val_labels[key].configure(text="{:.1f}".format(value))
+        if self.jog is None:
+            if not self._jog_hinted:
+                self._jog_hinted = True
+                self._log("先点「连接臂」，滑块才会真的动")
+            return
+        if self.busy_provider():
+            return
+        if self._jog_homing:
+            return                              # 回零中不接受点动
+        target = [round(self.jog_vars[k].get() * 2) / 2 for k in ("x", "y", "z", "r")]
+        with self._jog_cond:
+            self._jog_target = target        # 只保留最后一帧，拖动不堆积指令
+            self._jog_cond.notify()
+
+    def _jog_loop(self):
+        """工作线程：取最新目标 → set_coords（自带到位等待）→ 空闲时回读一次。"""
+        while True:
+            with self._jog_cond:
+                while not self._jog_stop and self._jog_target is None:
+                    self._jog_cond.wait(0.5)
+                if self._jog_stop:
+                    return
+                target = self._jog_target
+                self._jog_target = None
+            arm = self.jog
+            if arm is None:
+                return
+            try:
+                arm.set_coords(target, speed=self._jog_speed())
+            except Exception as exc:
+                self._log("点动失败：{}: {}".format(type(exc).__name__, exc))
+                continue
+            with self._jog_cond:
+                idle = self._jog_target is None
+            if idle:                          # 到位后校准一次真实坐标（可能被限位截断）
+                self._read_live_coords(arm, quiet=True)
+
+    def _jog_read(self):
+        if self.jog is None:
+            self._log("先连接臂")
+            return
+        arm = self.jog
+        threading.Thread(target=lambda: self._read_live_coords(arm), daemon=True).start()
+
+    def _jog_home(self):
+        if self.jog is None:
+            self._log("先连接臂")
+            return
+        if self.busy_provider():
+            self._log("分拣作业运行中，不能回零")
+            return
+        arm = self.jog
+        self._jog_homing = True
+        self._jog_set_enabled(False)
+        with self._jog_cond:
+            self._jog_target = None
+
+        def work():
+            self._log("G28 回零中，等限位开关到位…")
+            try:
+                arm.zero()
+            except Exception as exc:
+                self._log("回零失败：{}: {}".format(type(exc).__name__, exc))
+                self.ui_q.put(("jog_homed", None))
+                return
+            self._read_live_coords(arm)
+            self.ui_q.put(("jog_homed", None))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---------------------------------------------------------------- 读臂坐标
     def _read_arm_coords(self):
         """读对应臂的 M114 绝对坐标。
 
-        标定板块不常驻串口：每次临时开一次、读完立刻关，避免和分拣作业抢设备。
-        读之前必须已 G28 回零，否则读到的是上次残值。
+        点动已连着同一臂就直接复用那条串口；没连则临时开一次、读完立刻关，
+        避免和分拣作业抢设备。读之前必须已 G28 回零，否则读到的是上次残值。
         """
         if self.busy_provider():
             self._log("分拣运行中串口被流程占用，先停止再读坐标")
             return None
         which = self._which_arm()
         name = self._arm_name()
+        if self.jog is not None and self.jog_which == which:
+            coords = self._read_live_coords(self.jog)
+            return self._store_arm_coords(coords, which, name)
         arm = None
         try:
             port = self._arm_port()
@@ -575,6 +856,9 @@ class CalibPanel(tk.Frame):
                     arm._serial_port.close()
                 except Exception:
                     pass
+        return self._store_arm_coords(coords, which, name)
+
+    def _store_arm_coords(self, coords, which, name):
         if not coords or len(coords) < 3:
             self._log("{}臂读坐标无应答：确认已 G28 回零、串口正确、波特率 115200".format(name))
             return None
@@ -684,6 +968,11 @@ class CalibPanel(tk.Frame):
                     self._append(payload)
                 elif kind == "marks":
                     self._refresh_labels()
+                elif kind == "jog_coords":
+                    self._apply_jog_coords(payload)
+                elif kind == "jog_homed":
+                    self._jog_homing = False
+                    self._jog_set_enabled(self.jog is not None)
                 elif kind == "preview_err":
                     self._log("画面错误：" + str(payload))
                     self._stop_preview()
@@ -718,6 +1007,8 @@ class CalibPanel(tk.Frame):
     # ---------------------------------------------------------------- 关闭
     def close(self):
         self._closing = True
+        if self.jog is not None:
+            self._disconnect_jog()
         try:
             self.preview_evt.set()
             if self._preview_thread is not None and self._preview_thread.is_alive():
@@ -763,6 +1054,43 @@ def panel_selftest():
     # 读臂失败降级：串口空 → 返回 None、不抛异常
     panel.port_vars["feed"].set("")
     assert panel._read_arm_coords() is None, "空串口应返回 None"
+
+    # 臂点动：未连接时滑块禁用，拖动不运动也不抛异常
+    assert panel.jog is None, "初始不应连着臂"
+    assert panel.jog_scales["x"].instate(["disabled"]), "未连接时点动滑块应禁用"
+    assert str(panel.jog_home_btn["state"]) == "disabled", "未连接时 G28 应禁用"
+    panel._on_jog_slide("x", "12.5")
+    assert panel.jog_scales["x"].instate(["disabled"])
+    panel._sync_jog_sliders([100.0, -50.0, 60.0, 5.0])
+    assert abs(panel.jog_vars["x"].get() - 100.0) < 0.01, "滑块回写失败"
+
+    # 点动链路：假臂验证「拖滑块 → set_coords」，不下发串口也能跑
+    class _FakeJog:
+        def __init__(self):
+            self.sent = []
+            self.robot = object()
+
+        def set_coords(self, coords, speed=None):
+            self.sent.append(([round(float(v), 1) for v in coords], speed))
+
+        def close(self):
+            pass
+
+    fake = _FakeJog()
+    panel.jog, panel.jog_which = fake, "feed"
+    panel._jog_stop = False
+    panel._jog_thread = threading.Thread(target=panel._jog_loop, daemon=True)
+    panel._jog_thread.start()
+    for key, val in (("x", "120"), ("y", "-40"), ("z", "55"), ("r", "0")):
+        panel.jog_vars[key].set(float(val))
+    panel._on_jog_slide("x", "120")
+    deadline = time.time() + 2.0
+    while time.time() < deadline and not fake.sent:
+        time.sleep(0.02)
+    assert fake.sent, "拖滑块没有下发坐标"
+    assert fake.sent[-1][0] == [120.0, -40.0, 55.0, 0.0], \
+        "点动目标不对: {}".format(fake.sent[-1])
+    panel._disconnect_jog()
 
     panel._append("自检日志")
     assert "自检日志" in panel.log_text.get("1.0", "end")
